@@ -1,0 +1,6 @@
+# Runtime dependencies for the desktop voice-typing widget (Windows).
+# Tkinter ships with the official python.org Windows installer and is not a pip package.
+# Tested with Python 3.12, numpy 2.5.1 and sounddevice 0.5.6.
+# The local web app (server.py) only uses the Python standard library.
+numpy>=1.24
+sounddevice>=0.4.6

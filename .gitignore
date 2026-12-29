@@ -1,0 +1,19 @@
+# Local runtime state, logs and temporary audio (created automatically)
+runtime/
+
+# Per-user settings (created by install_shortcuts.py or the settings dialog)
+voice-config.json
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# Editors / OS
+.vscode/
+.idea/
+Thumbs.db
+desktop.ini
+.DS_Store
