@@ -328,6 +328,7 @@ def get_engine_daemon():
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
             text=True,
+            encoding="utf-8",
             bufsize=1,
             cwd=str(ROOT),
         )
@@ -338,6 +339,17 @@ def get_engine_daemon():
     return _ENGINE_DAEMON
 
 
+def reset_engine_daemon() -> None:
+    """Forget a broken daemon so that the next request starts a fresh one."""
+    global _ENGINE_DAEMON
+    proc, _ENGINE_DAEMON = _ENGINE_DAEMON, None
+    if proc is not None:
+        try:
+            proc.kill()
+        except OSError:
+            pass
+
+
 def send_engine_request(payload: dict) -> dict:
     """Send one JSON request to the persistent engine daemon and return its JSON response."""
     proc = get_engine_daemon()
@@ -345,9 +357,11 @@ def send_engine_request(payload: dict) -> dict:
         proc.stdin.write(json.dumps(payload) + "\n")
         proc.stdin.flush()
     except (BrokenPipeError, ValueError, OSError):
+        reset_engine_daemon()
         raise RuntimeError("engine daemon stdin is closed")
     line = proc.stdout.readline() if proc.stdout is not None else ""
     if not line:
+        reset_engine_daemon()
         raise RuntimeError("engine daemon closed stdout")
     return json.loads(line)
 
