@@ -1,41 +1,43 @@
 #!/usr/bin/env node
 /*
- * Offline Persian speech-to-text engine for the desktop hotkey widget.
+ * Offline Persian speech-to-text engine for the desktop widget.
  *
- * Runs the official TinyASR WebAssembly build (single thread) inside Node.js,
- * so the hotkey path does not need a browser tab to be open. Audio input is a
- * raw mono float32 PCM stream at 16 kHz (little endian), prepared by
- * voice_hotkey.py from the microphone recording with numpy resampling.
+ * Runs Shenava Rizeh 32M (ONNX fp16, embedded weights) with ONNX Runtime Web
+ * (WASM backend, single thread) inside Node.js, so the hotkey path does not
+ * need a browser tab. Audio input is raw mono float32 PCM at 16 kHz (little
+ * endian), prepared by voice_hotkey.py from the microphone recording.
  *
  * Usage:
- *   node asr_engine.js --pcm <file.f32> [--lang fa] [--words]
+ *   node asr_engine.js --pcm <file.f32> [--lang fa] [--model <onnx>]
  *
  * Prints exactly one JSON object on stdout:
  *   {"ok":true,"text":"...","lang":"fa","duration":..,"rtf":..,"ms_total":..}
  *   {"ok":false,"error":"..."}   (exit code 1)
  *
- * TinyASR: https://github.com/dkaraush/tinyasr (GPL-3.0), (c) Telegram
+ * Shenava Rizeh: https://huggingface.co/Reza2kn/Shenava-Rizeh-v1.0-ONNX-fp16 (Apache-2.0)
+ * ONNX Runtime:  https://github.com/microsoft/onnxruntime (MIT)
  */
 'use strict';
 
 const fs = require('fs');
 const path = require('path');
-const zlib = require('zlib');
+const Module = require('module');
+const { pathToFileURL } = require('url');
+const core = require('./app/shenava-core.js');
 
 const ROOT = __dirname;
 const APP = path.join(ROOT, 'app');
 const DEFAULT_PATHS = {
-  wasm_relaxed: path.join(APP, 'tinyasr-relaxed.wasm'),
-  wasm_plain: path.join(APP, 'tinyasr.wasm'),
-  model: path.join(APP, 'models', 'fa.tzf.gz'),
-  vad: path.join(APP, 'models', 'silero_vad.onnx.gz'),
-  para: path.join(APP, 'models', 'tinypar.tpar.gz'),
+  vendor: path.join(APP, 'vendor', 'ort'),
+  modelDir: path.join(APP, 'models', 'shenava'),
+  model: path.join(APP, 'models', 'shenava', 'shenava-32m-v5_ctc_fixed2005_len_att70_13_fp16_full_io_embedded.onnx'),
+  tokens: path.join(APP, 'models', 'shenava', 'tokens.json'),
+  preprocessor: path.join(APP, 'models', 'shenava', 'preprocessor.json'),
+  melFilters: path.join(APP, 'models', 'shenava', 'mel_filters_slaney_80x257.json'),
 };
-const BEAM = 1; // greedy, same as the official web demo (see index.html worker-src)
-const CHUNK = 80000; // 5 s of 16 kHz audio per push, same as the official worker
 
 function parseArgs(argv) {
-  const opts = { lang: 'fa', pcm: '', words: false, langId: false, wasm: '', model: '', vad: '', para: '' };
+  const opts = { pcm: '', lang: 'fa', model: '', tokens: '', preprocessor: '', melFilters: '', help: false };
   for (let i = 2; i < argv.length; i++) {
     const a = argv[i];
     const next = () => {
@@ -44,157 +46,93 @@ function parseArgs(argv) {
     };
     if (a === '--pcm') opts.pcm = next();
     else if (a === '--lang') opts.lang = next();
-    else if (a === '--wasm') opts.wasm = next();
     else if (a === '--model') opts.model = next();
-    else if (a === '--vad') opts.vad = next();
-    else if (a === '--para') opts.para = next();
-    else if (a === '--words') opts.words = true;
+    else if (a === '--tokens') opts.tokens = next();
+    else if (a === '--preprocessor') opts.preprocessor = next();
+    else if (a === '--mel-filters') opts.melFilters = next();
     else if (a === '--help' || a === '-h') opts.help = true;
     else throw new Error('unknown argument: ' + a);
   }
   return opts;
 }
 
-function run(opts) {
-  const t0 = performance.now();
-  const pcmPath = opts.pcm;
-  if (!pcmPath) throw new Error('--pcm is required');
+function loadOrt(vendorDir) {
+  // ort.wasm.min.js is a browser-style IIFE (var ort = ...), not a CommonJS
+  // module. Compile it with a real filename so __dirname/require work.
+  const file = path.join(vendorDir, 'ort.wasm.min.js');
+  const src = fs.readFileSync(file, 'utf8');
+  const mod = new Module(file, module);
+  mod.filename = file;
+  mod.paths = Module._nodeModulePaths(vendorDir);
+  mod._compile(src + '\nmodule.exports = ort;', file);
+  const ort = mod.exports;
+  ort.env.logLevel = 'error';
+  ort.env.wasm.wasmPaths = pathToFileURL(vendorDir + path.sep).href;
+  ort.env.wasm.numThreads = 1;
+  ort.env.wasm.simd = true;
+  ort.env.wasm.proxy = false;
+  return ort;
+}
 
-  const raw = fs.readFileSync(pcmPath);
+function readJson(file) {
+  return JSON.parse(fs.readFileSync(file, 'utf8'));
+}
+
+async function run(opts) {
+  const t0 = performance.now();
+  if (!opts.pcm) throw new Error('--pcm is required');
+  const raw = fs.readFileSync(opts.pcm);
   const sampleCount = Math.floor(raw.byteLength / 4);
   if (sampleCount <= 0) throw new Error('empty audio');
   const pcm = new Float32Array(sampleCount);
   // copy exact bytes, independent of Node's Buffer pool alignment
   Buffer.from(pcm.buffer, pcm.byteOffset, sampleCount * 4).set(raw.subarray(0, sampleCount * 4));
 
-  // Pick the relaxed-SIMD build when this CPU/V8 supports it, like the web demo.
-  let wasmBytes = null;
-  if (opts.wasm) {
-    wasmBytes = fs.readFileSync(opts.wasm);
-  } else {
-    try {
-      const relaxed = fs.readFileSync(DEFAULT_PATHS.wasm_relaxed);
-      if (WebAssembly.validate(relaxed)) wasmBytes = relaxed;
-    } catch (_) { /* fall through to the plain build */ }
-    if (!wasmBytes) wasmBytes = fs.readFileSync(DEFAULT_PATHS.wasm_plain);
-  }
-  const instance = new WebAssembly.Instance(new WebAssembly.Module(wasmBytes), {
-    env: { now: () => performance.now() / 1000 },
+  const modelPath = opts.model || DEFAULT_PATHS.model;
+  const tokenPath = opts.tokens || DEFAULT_PATHS.tokens;
+  const preprocessorPath = opts.preprocessor || DEFAULT_PATHS.preprocessor;
+  const melPath = opts.melFilters || DEFAULT_PATHS.melFilters;
+  const [tokens, preprocessor, melFilters] = [
+    readJson(tokenPath), readJson(preprocessorPath), readJson(melPath),
+  ];
+  const ort = loadOrt(DEFAULT_PATHS.vendor);
+
+  // Run exactly one inference window at a time. The Node process is short-lived
+  // (one recording per invocation), so the session loads once per call.
+  const engine = core.createEngine({
+    ort,
+    tokens,
+    preprocessor,
+    melFilters,
+    maxSeconds: core.DEFAULT_MAX_SECONDS,
+    overlapSeconds: core.DEFAULT_OVERLAP_SECONDS,
+    minSeconds: core.DEFAULT_MIN_SECONDS,
+    loadSession: () => ort.InferenceSession.create(fs.readFileSync(modelPath), {
+      executionProviders: ['wasm'],
+      graphOptimizationLevel: 'all',
+    }),
   });
-  const x = instance.exports;
-  if (!x.memory) throw new Error('wasm module has no memory export');
-  const MEM = x.memory;
-  const mem = () => new Uint8Array(MEM.buffer);
-  const decoder = new TextDecoder();
-  function str(p) {
-    if (!p) return null;
-    const m = mem();
-    let e = p;
-    while (m[e]) e++;
-    return decoder.decode(m.slice(p, e));
-  }
-  function put(b) {
-    const p = x.tinyasr_alloc(b.length);
-    if (!p) throw new Error('wasm allocation failed');
-    mem().set(b, p);
-    return [p, b.length];
-  }
-  function free(block) { x.tinyasr_dealloc(block[0], block[1]); }
-  function cstr(s) { return put(new TextEncoder().encode(s + '\0')); }
-  function create(make, lang) {
-    const l = cstr(lang || '');
-    const err = x.tinyasr_alloc(512);
-    mem()[err] = 0;
-    let p, e;
-    try {
-      p = make(l[0], err, 512);
-      e = str(err);
-    } finally {
-      free(l);
-      x.tinyasr_dealloc(err, 512);
-    }
-    if (!p) throw new Error(e || 'could not start recognition');
-    return p;
-  }
-  function withPcm(a, fn) {
-    const p = x.tinyasr_alloc(a.length * 4);
-    if (!p) throw new Error('wasm allocation failed');
-    new Float32Array(MEM.buffer, p, a.length).set(a);
-    try { return fn(p); } finally { x.tinyasr_dealloc(p, a.length * 4); }
-  }
 
-  const vad = new Uint8Array(zlib.gunzipSync(fs.readFileSync(opts.vad || DEFAULT_PATHS.vad)));
-  let para = null;
-  try {
-    para = new Uint8Array(zlib.gunzipSync(fs.readFileSync(opts.para || DEFAULT_PATHS.para)));
-  } catch (_) { para = null; } // punctuation model is optional, like in the web demo
-  const modelBuf = zlib.gunzipSync(fs.readFileSync(opts.model || DEFAULT_PATHS.model));
-
-  const tLoad0 = performance.now();
-  const a = put(modelBuf);
-  const v = put(vad);
-  const err = x.tinyasr_alloc(256);
-  let M, e;
-  try {
-    M = x.tinyasr_load(a[0], a[1], v[0], v[1], err, 256);
-    e = str(err);
-  } finally {
-    free(a); free(v); x.tinyasr_dealloc(err, 256);
-  }
-  if (!M) throw new Error(e || 'could not load the speech model');
-  if (para) {
-    const pb = put(para);
-    const pe = x.tinyasr_alloc(256);
-    try { x.tinyasr_set_para(M, pb[0], pb[1], pe, 256); }
-    finally { free(pb); x.tinyasr_dealloc(pe, 256); }
-  }
-  const tLoad1 = performance.now();
-
-  const f = create((l, errp, n) => x.tinyasr_file_new(M, l, BEAM, errp, n), opts.lang);
-  const all = [];
-  const drain = () => {
-    for (let r; (r = x.tinyasr_file_next(f));) {
-      const words = JSON.parse(str(r));
-      if (Array.isArray(words)) all.push(...words);
-    }
-  };
-  const tAsr0 = performance.now();
-  try {
-    for (let off = 0; off < pcm.length; off += CHUNK) {
-      const ch = pcm.subarray(off, Math.min(off + CHUNK, pcm.length));
-      withPcm(ch, (p) => x.tinyasr_file_push(f, p, ch.length));
-      drain();
-    }
-    x.tinyasr_file_finish(f);
-    drain();
-  } finally {
-    try { x.tinyasr_file_free(f); } catch (_) { /* ignore */ }
-  }
-  const tAsr1 = performance.now();
-  let text = '';
-  for (let i = 0; i < all.length; i++) {
-    const w = all[i];
-    if (!w || typeof w.text !== 'string') continue;
-    if (w.text === '\n' || w.text === '\n\n') text += w.text;
-    else text += (i && !w.join ? ' ' : '') + w.text;
-  }
-  text = text.replace(/[ \t]+\n/g, '\n').trim();
-
-  const duration = sampleCount / 16000;
-  const msAsr = tAsr1 - tAsr0;
-  const result = {
+  const result = await engine.transcribe(pcm);
+  const duration = result.duration;
+  const out = {
     ok: true,
-    text,
-    lang: opts.lang,
+    text: result.text,
+    lang: opts.lang || 'fa',
+    engine: core.ENGINE_NAME,
     duration: Number(duration.toFixed(3)),
-    rtf: duration > 0 ? Number(((msAsr / 1000) / duration).toFixed(4)) : 0,
-    ms_total: Math.round(tAsr1 - t0),
-    ms_load: Math.round(tLoad1 - tLoad0),
-    ms_asr: Math.round(msAsr),
-    words_count: all.length,
+    rtf: result.rtf,
+    ms_total: Math.round(performance.now() - t0),
+    ms_load: result.ms_load,
+    ms_asr: result.ms_asr,
+    ms_infer: result.ms_infer,
+    ms_feature: result.ms_feature,
+    ms_decode: result.ms_decode,
+    segments: result.segments || 0,
+    words_count: result.text ? result.text.split(/\s+/).filter(Boolean).length : 0,
   };
-  if (opts.words) result.words = all;
-  return result;
+  if (result.silent) out.silent = true;
+  return out;
 }
 
 function main() {
@@ -207,19 +145,18 @@ function main() {
   }
   if (opts.help) {
     process.stdout.write(
-      'Usage: node asr_engine.js --pcm <raw-float32-16k-mono.f32> [--lang fa] [--words]\n' +
-      'Optional: --wasm <file> --model <fa.tzf.gz> --vad <silero_vad.onnx.gz> --para <tinypar.tpar.gz>\n'
+      'Usage: node asr_engine.js --pcm <raw-float32-16k-mono.f32> [--lang fa]\n' +
+      'Optional: --model <model.onnx> --tokens <tokens.json> --preprocessor <preprocessor.json> --mel-filters <mel.json>\n'
     );
     return;
   }
-  let result;
-  try {
-    result = run(opts);
-  } catch (err) {
-    result = { ok: false, error: String((err && err.stack) || err) };
-  }
-  process.stdout.write(JSON.stringify(result) + '\n');
-  if (!result.ok) process.exit(1);
+  run(opts).then((result) => {
+    process.stdout.write(JSON.stringify(result) + '\n');
+  }).catch((err) => {
+    process.stdout.write(JSON.stringify({ ok: false, error: String((err && err.stack) || err) }) + '\n');
+    process.exitCode = 1;
+  });
 }
 
-main();
+if (require.main === module) main();
+module.exports = { parseArgs, loadOrt, run };

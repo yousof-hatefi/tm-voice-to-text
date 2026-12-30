@@ -2,7 +2,7 @@
 """Microphone capture + audio helpers for TM Voice to Text.
 
 Uses sounddevice (PortAudio) for the real microphone and numpy for resampling
-to the 16 kHz mono float32 PCM that the TinyASR engine expects.
+to the 16 kHz mono float32 PCM that the Shenava engine expects.
 """
 from __future__ import annotations
 

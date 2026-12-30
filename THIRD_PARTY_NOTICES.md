@@ -3,35 +3,39 @@
 TM Voice to Text bundles and builds on the following third-party works. Their
 licenses apply to the corresponding files and components.
 
-## TinyASR
+## Shenava Rizeh (Shenava-1) — Persian speech recognition model
 
-- **Project:** tinyasr — <https://github.com/dkaraush/tinyasr>
-- **Models:** <https://huggingface.co/TelegramMessenger/TinyASR>
-- **Author / copyright:** the TinyASR authors (dkaraush / Telegram); see the upstream repository.
-- **License:** GNU General Public License v3.0 or later, with an additional
-  permission for app stores (`LICENSE` and `licenses/TinyASR-LICENSE-EXCEPTION.md`).
-- **Components used in this repository:**
-  - `app/tinyasr.wasm`, `app/tinyasr-relaxed.wasm`, `app/tinyasr-mt.wasm`,
-    `app/tinyasr-mt-relaxed.wasm` — WebAssembly builds of the TinyASR engine
-    (single-threaded and multi-threaded, plain SIMD and Relaxed SIMD).
-  - `app/models/fa.tzf.gz` — the Persian (`fa`) INT4 speech recognition model
-    (34.2 MiB compressed; about 35.8 MB).
-  - `app/models/tinypar.tpar.gz` — the TinyASR paragraph / punctuation model.
-  - `app/index.html` — localized Persian user interface and worker code derived
-    from the TinyASR web demo and built against the TinyASR WebAssembly API.
-  - `asr_engine.js` — Node.js wrapper around the TinyASR WASM build.
-- **Source availability:** the corresponding source of TinyASR is available at
-  <https://github.com/dkaraush/tinyasr>. The TinyASR model files are trained
-  primarily on YODAS v3 (ESPnet, CC BY 3.0); see the upstream repository and
-  dataset card for details.
+- **Project:** Shenava-1 — <https://github.com/Reza2kn/shenava-1>
+- **Model:** `Shenava-Rizeh-v1.0-ONNX-fp16` — <https://huggingface.co/Reza2kn/Shenava-Rizeh-v1.0-ONNX-fp16>
+  (collection: <https://huggingface.co/collections/Reza2kn/shenava-10-open-streaming-persian-asr-and-captioning>)
+- **Author / copyright:** Reza2kn and the Shenava-1 contributors; see the model
+  card and project repository for citation details.
+- **License:** Apache License 2.0 (`licenses/Shenava-Rizeh-APACHE-2.0.txt`).
+- **Components used in this repository (`app/models/shenava/`):**
+  - `shenava-32m-v5_ctc_fixed2005_len_att70_13_fp16_full_io_embedded.onnx` —
+    the 32M-parameter fp16 ONNX export with embedded weights (about 59 MB).
+  - `tokens.json` — SentencePiece BPE tokenizer (1024 tokens + blank id 1024).
+  - `preprocessor.json` — feature extraction / fixed-window configuration
+    (16 kHz, 80 log-mel bins, 2005 frames).
+  - `mel_filters_slaney_80x257.json` — Slaney-normalized mel filterbank.
+- **Integration code written for this project:** `app/shenava-core.js`
+  (feature extraction, windowing, silence detection, greedy CTC decoding and
+  chunk merging), `app/shenava-worker.js` (browser Web Worker), `asr_engine.js`
+  (Node.js CLI used by the desktop widget) and `app/index.html` (web UI).
+  These files are original to TM Voice to Text and are not copied from the
+  upstream project.
 
-## Silero VAD
+## ONNX Runtime Web
 
-- **Project:** Silero VAD — <https://github.com/snakers4/silero-vad>
-- **Copyright:** (c) 2020-present Silero Team
-- **License:** MIT (`licenses/Silero-VAD-LICENSE.txt`)
-- **Component used in this repository:** `app/models/silero_vad.onnx.gz`
-  (voice activity detection; used by both the web app and the desktop engine).
+- **Project:** ONNX Runtime — <https://onnxruntime.ai/> ·
+  <https://github.com/microsoft/onnxruntime>
+- **Copyright:** (c) Microsoft Corporation.
+- **License:** MIT (`licenses/ONNX-Runtime-MIT.txt`).
+- **Components used in this repository (`app/vendor/ort/`, version 1.26.0):**
+  - `ort.wasm.min.js` — ONNX Runtime Web loader (WASM backend).
+  - `ort-wasm-simd-threaded.mjs` and `ort-wasm-simd-threaded.wasm` — the
+    WebAssembly build, used in single-threaded SIMD mode by both the desktop
+    widget (inside Node.js) and the offline web app (inside a Web Worker).
 
 ## Runtime dependencies (not bundled)
 

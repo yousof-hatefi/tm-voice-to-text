@@ -59,11 +59,13 @@ def ensure_default_config() -> None:
     if cfg.exists():
         return
     cfg.write_text(json.dumps({
-        "hotkey": "ctrl+alt+q",
+        "hotkey": "rctrl",
         "auto_paste": True,
         "max_record_seconds": 120,
         "input_device": None,
         "language": "fa",
+        "theme": "kashi",
+        "base": "dark",
     }, ensure_ascii=False, indent=2), encoding="utf-8")
 
 
@@ -79,14 +81,14 @@ def main(argv=None) -> int:
 
     jobs: list[tuple[str, Path, str, str]] = []
     # (label, path, script, description)
-    jobs.append(("desktop-full", desktop_dir() / FULL_SHORTCUT, str(server), "Persian speech to text (offline, TinyASR)"))
-    jobs.append(("startmenu-full", start_menu_dir() / FULL_SHORTCUT, str(server), "Persian speech to text (offline, TinyASR)"))
-    jobs.append(("sendto-full", sendto_dir() / FULL_SHORTCUT, str(server), "Persian speech to text (offline, TinyASR)"))
-    jobs.append(("desktop-voice", desktop_dir() / WIDGET_SHORTCUT, str(widget), "Persian voice typing (offline, TinyASR)"))
-    jobs.append(("startmenu-voice", start_menu_dir() / WIDGET_SHORTCUT, str(widget), "Persian voice typing (offline, TinyASR)"))
+    jobs.append(("desktop-full", desktop_dir() / FULL_SHORTCUT, str(server), "Persian speech to text (offline, Shenava)"))
+    jobs.append(("startmenu-full", start_menu_dir() / FULL_SHORTCUT, str(server), "Persian speech to text (offline, Shenava)"))
+    jobs.append(("sendto-full", sendto_dir() / FULL_SHORTCUT, str(server), "Persian speech to text (offline, Shenava)"))
+    jobs.append(("desktop-voice", desktop_dir() / WIDGET_SHORTCUT, str(widget), "Persian voice typing (offline, Shenava)"))
+    jobs.append(("startmenu-voice", start_menu_dir() / WIDGET_SHORTCUT, str(widget), "Persian voice typing (offline, Shenava)"))
     if not args.no_startup:
         jobs.append(("startup-voice", voice_win.startup_shortcut_path(WIDGET_SHORTCUT), str(widget),
-                     "Persian voice typing (offline, TinyASR)"))
+                     "Persian voice typing (offline, Shenava)"))
 
     ensure_default_config()
     (ROOT / "runtime").mkdir(exist_ok=True)

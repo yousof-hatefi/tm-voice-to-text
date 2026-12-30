@@ -43,18 +43,44 @@ VK_SHIFT = 0x10
 VK_CONTROL = 0x11
 VK_MENU = 0x12
 VK_LWIN = 0x5B
+VK_RCONTROL = 0xA3
+
+# Low-level hooks (single-tap Right Ctrl). The hook never swallows events.
+WH_KEYBOARD_LL = 13
+WH_MOUSE_LL = 14
+WM_KEYDOWN = 0x0100
+WM_KEYUP = 0x0101
+WM_SYSKEYDOWN = 0x0104
+WM_SYSKEYUP = 0x0105
+WM_LBUTTONDOWN = 0x0201
+WM_RBUTTONDOWN = 0x0204
+WM_MBUTTONDOWN = 0x0207
+WM_XBUTTONDOWN = 0x020B
+WM_NCLBUTTONDOWN = 0x00A1
+WM_NCRBUTTONDOWN = 0x00A4
+WM_NCMBUTTONDOWN = 0x00A7
+WM_APP_TAP = WM_APP + 2
 
 ERROR_HOTKEY_ALREADY_REGISTERED = 1409
 ERROR_ALREADY_EXISTS = 183
 CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
 ULONG_PTR = ctypes.c_size_t
+HOOKPROC = ctypes.WINFUNCTYPE(ctypes.c_ssize_t, ctypes.c_int, wintypes.WPARAM, wintypes.LPARAM)
 
 if IS_WINDOWS:
     user32 = ctypes.WinDLL("user32", use_last_error=True)
     kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
 
     # ---- prototypes (64-bit safe!) ----
+    user32.SetWindowsHookExW.argtypes = [ctypes.c_int, HOOKPROC, ctypes.c_void_p, wintypes.DWORD]
+    user32.SetWindowsHookExW.restype = ctypes.c_void_p
+    user32.UnhookWindowsHookEx.argtypes = [ctypes.c_void_p]
+    user32.UnhookWindowsHookEx.restype = wintypes.BOOL
+    user32.CallNextHookEx.argtypes = [ctypes.c_void_p, ctypes.c_int, wintypes.WPARAM, wintypes.LPARAM]
+    user32.CallNextHookEx.restype = ctypes.c_ssize_t
+    kernel32.GetModuleHandleW.argtypes = [wintypes.LPCWSTR]
+    kernel32.GetModuleHandleW.restype = ctypes.c_void_p
     user32.GetForegroundWindow.argtypes = []
     user32.GetForegroundWindow.restype = wintypes.HWND
     user32.IsWindow.argtypes = [wintypes.HWND]
@@ -151,6 +177,16 @@ def set_app_user_model_id(app_id: str) -> None:
 # ---------------------------------------------------------------------------
 # hotkeys
 # ---------------------------------------------------------------------------
+class KBDLLHOOKSTRUCT(ctypes.Structure):
+    _fields_ = [
+        ("vkCode", wintypes.DWORD),
+        ("scanCode", wintypes.DWORD),
+        ("flags", wintypes.DWORD),
+        ("time", wintypes.DWORD),
+        ("dwExtraInfo", ULONG_PTR),
+    ]
+
+
 _MOD_NAMES = {
     "ctrl": ("ctrl", MOD_CONTROL),
     "control": ("ctrl", MOD_CONTROL),
@@ -180,8 +216,63 @@ _KEY_DISPLAY = {
 class HotkeySpec:
     mods: int          # MOD_* flags (without MOD_NOREPEAT)
     vk: int            # virtual-key code
-    canonical: str     # e.g. "ctrl+alt+space"
-    display: str       # e.g. "Ctrl+Alt+Space"
+    canonical: str     # e.g. "ctrl+alt+space" or "rctrl"
+    display: str       # e.g. "Ctrl+Alt+Space" or "Right Ctrl"
+    tap_only: bool = False  # True for the single-tap Right Ctrl listener
+
+
+def rctrl_spec() -> HotkeySpec:
+    """Special hotkey: one short tap of the right Ctrl key (no modifiers)."""
+    return HotkeySpec(mods=0, vk=VK_RCONTROL, canonical="rctrl", display="Right Ctrl", tap_only=True)
+
+
+class RightCtrlTapDetector:
+    """Pure state machine deciding whether Right Ctrl was a single short tap.
+
+    A hold that lasts too long, or any other key / mouse click pressed while
+    Right Ctrl is held, cancels the tap. Repeats of Right Ctrl itself are
+    ignored. No Win32 calls here so it is unit-testable everywhere.
+    """
+
+    def __init__(self, max_hold: float = 0.45, min_hold: float = 0.015):
+        self.max_hold = float(max_hold)
+        self.min_hold = float(min_hold)
+        self._down_at = None
+        self._invalid = False
+
+    @property
+    def is_down(self) -> bool:
+        return self._down_at is not None
+
+    def key_down(self, vk: int, now: float, other_down: bool = False) -> bool:
+        if int(vk) == VK_RCONTROL:
+            # If a previous key-up was lost (e.g. a secure-attention sequence),
+            # a much later key-down starts a fresh press instead of staying stuck.
+            if self._down_at is not None and (float(now) - self._down_at) > self.max_hold:
+                self._down_at = None
+            if self._down_at is None:
+                self._down_at = float(now)
+                self._invalid = bool(other_down)
+            return False
+        self.other_activity(now)
+        return False
+
+    def other_activity(self, now: float = 0.0) -> None:
+        if self._down_at is not None:
+            self._invalid = True
+
+    def key_up(self, vk: int, now: float) -> bool:
+        if int(vk) != VK_RCONTROL or self._down_at is None:
+            return False
+        held = float(now) - self._down_at
+        invalid = self._invalid
+        self._down_at = None
+        self._invalid = False
+        return (not invalid) and (self.min_hold <= held <= self.max_hold)
+
+    def cancel(self) -> None:
+        self._down_at = None
+        self._invalid = False
 
 
 def _key_name_to_vk(key: str) -> int:
@@ -233,10 +324,13 @@ def hotkey_from_parts(mods: int, vk: int) -> HotkeySpec:
 
 
 def parse_hotkey(text: str) -> HotkeySpec:
-    """Parse strings like 'ctrl+alt+space' or 'Ctrl + Shift + Q'."""
+    """Parse strings like 'ctrl+alt+space', 'Ctrl + Shift + Q' or 'rctrl'."""
     raw = (text or "").strip()
     if not raw:
         raise ValueError("کلید میانبر خالی است.")
+    compact = raw.lower().replace("_", "").replace("-", "").replace(" ", "")
+    if compact in ("rctrl", "rightctrl"):
+        return rctrl_spec()
     tokens = [t.strip() for t in raw.replace(" ", "+").split("+") if t.strip()]
     mods = 0
     key = None
@@ -256,6 +350,8 @@ def parse_hotkey(text: str) -> HotkeySpec:
 def vk_to_key_name(vk: int) -> str | None:
     """Best-effort VK -> lowercase name used in config (for the settings dialog)."""
     vk = int(vk)
+    if vk == VK_RCONTROL:
+        return "rctrl"
     if vk in (0x20, 0x0D, 0x09, 0x1B, 0x08, 0x2E, 0x2D, 0x24, 0x23, 0x21, 0x22, 0x26, 0x28, 0x25, 0x27):
         return _KEY_DISPLAY[vk].lower()
     if 0x30 <= vk <= 0x39:
@@ -334,8 +430,143 @@ class HotkeyListener:
             self.thread.join(timeout=1.0)
 
 
-def register_hotkey(spec: HotkeySpec, callback, hotkey_id: int = 1) -> HotkeyListener:
+class RightCtrlTapListener:
+    """Global low-level hook that fires on one short tap of Right Ctrl.
+
+    The hook only observes keyboard/mouse events and always forwards them to
+    the next hook, so normal Ctrl shortcuts keep working. Callback work is
+    deferred to the listener thread's message loop; the hook procedure itself
+    stays minimal and never blocks.
+    """
+
+    def __init__(self, callback):
+        import threading
+
+        self.callback = callback
+        self.thread = threading.Thread(target=self._run, name="TMVoiceRightCtrl", daemon=True)
+        self.registered = threading.Event()
+        self.ok = False
+        self.error_code = 0
+        self.tid = 0
+        self._kb_hook = None
+        self._mouse_hook = None
+        self._kb_cb = None
+        self._mouse_cb = None
+        self._detector = RightCtrlTapDetector()
+
+    def start(self, timeout: float = 3.0) -> bool:
+        self.thread.start()
+        self.registered.wait(timeout)
+        return self.ok
+
+    def _run(self) -> None:
+        if not IS_WINDOWS:
+            self.registered.set()
+            return
+        self.tid = kernel32.GetCurrentThreadId()
+        try:
+            hmod = kernel32.GetModuleHandleW(None)
+            self._kb_cb = HOOKPROC(self._kb_proc)
+            self._mouse_cb = HOOKPROC(self._mouse_proc)
+            self._kb_hook = user32.SetWindowsHookExW(WH_KEYBOARD_LL, self._kb_cb, hmod, 0)
+            if not self._kb_hook:
+                self.error_code = ctypes.get_last_error()
+                self.registered.set()
+                return
+            try:
+                self._mouse_hook = user32.SetWindowsHookExW(WH_MOUSE_LL, self._mouse_cb, hmod, 0)
+            except Exception:
+                self._mouse_hook = None
+            self.ok = True
+            self.registered.set()
+            msg = wintypes.MSG()
+            while True:
+                r = user32.GetMessageW(ctypes.byref(msg), None, 0, 0)
+                if r == 0 or r == -1:
+                    break
+                if msg.message == WM_APP_TAP:
+                    try:
+                        self.callback()
+                    except Exception:
+                        pass
+                elif msg.message == WM_APP + 1:
+                    break
+        except Exception:
+            self.error_code = ctypes.get_last_error()
+            self.registered.set()
+        finally:
+            for hook in (self._mouse_hook, self._kb_hook):
+                if hook:
+                    try:
+                        user32.UnhookWindowsHookEx(hook)
+                    except Exception:
+                        pass
+            self._kb_hook = None
+            self._mouse_hook = None
+            self._detector.cancel()
+
+    def _any_other_down(self) -> bool:
+        """True if a mouse button or another modifier is held right now."""
+        try:
+            for vk in (0x01, 0x02, 0x03, 0x04, 0x05, 0x06,
+                       0xA0, 0xA1, 0xA2, 0xA4, 0xA5, 0x5B, 0x5C):
+                if user32.GetAsyncKeyState(vk) & 0x8000:
+                    return True
+        except Exception:
+            pass
+        return False
+
+    def _kb_proc(self, n_code, w_param, l_param):
+        if n_code >= 0:
+            try:
+                kb = ctypes.cast(l_param, ctypes.POINTER(KBDLLHOOKSTRUCT)).contents
+                msg = int(w_param)
+                vk = int(kb.vkCode)
+                now = time.perf_counter()
+                if msg in (WM_KEYDOWN, WM_SYSKEYDOWN):
+                    if vk == VK_RCONTROL:
+                        self._detector.key_down(vk, now, other_down=self._any_other_down())
+                    elif self._detector.is_down:
+                        self._detector.other_activity(now)
+                elif msg in (WM_KEYUP, WM_SYSKEYUP) and vk == VK_RCONTROL:
+                    if self._detector.key_up(vk, now):
+                        try:
+                            user32.PostThreadMessageW(self.tid, WM_APP_TAP, 0, 0)
+                        except Exception:
+                            pass
+            except Exception:
+                pass
+        return user32.CallNextHookEx(None, n_code, w_param, l_param)
+
+    def _mouse_proc(self, n_code, w_param, l_param):
+        if n_code >= 0 and int(w_param) in (
+            WM_LBUTTONDOWN, WM_RBUTTONDOWN, WM_MBUTTONDOWN, WM_XBUTTONDOWN,
+            WM_NCLBUTTONDOWN, WM_NCRBUTTONDOWN, WM_NCMBUTTONDOWN,
+        ):
+            try:
+                self._detector.other_activity(time.perf_counter())
+            except Exception:
+                pass
+        return user32.CallNextHookEx(None, n_code, w_param, l_param)
+
+    def stop(self) -> None:
+        if self.tid and IS_WINDOWS:
+            try:
+                user32.PostThreadMessageW(self.tid, WM_QUIT, 0, 0)
+            except Exception:
+                pass
+        if self.thread.is_alive():
+            self.thread.join(timeout=1.0)
+
+
+def register_hotkey(spec: HotkeySpec, callback, hotkey_id: int = 1):
     """Create + start a listener or raise HotkeyError with a Persian message."""
+    if getattr(spec, "tap_only", False):
+        tap_listener = RightCtrlTapListener(callback)
+        if tap_listener.start():
+            return tap_listener
+        code = tap_listener.error_code
+        raise HotkeyError("فعال‌سازی ضربهٔ کوتاه %s ممکن نشد (کد %d)." % (spec.display, code), code)
     listener = HotkeyListener(spec, callback, hotkey_id)
     if listener.start():
         return listener
@@ -468,6 +699,16 @@ def paste_clipboard() -> bool:
 
 def send_hotkey_for_test(spec: HotkeySpec) -> bool:
     """Synthesize the global hotkey (used by automated tests)."""
+    if getattr(spec, "tap_only", False):
+        # a realistic short tap: hold for ~60 ms like a human tap
+        down = (_key_input(VK_RCONTROL, False),)
+        up = (_key_input(VK_RCONTROL, True),)
+        d = (INPUT * 1)(*down)
+        u = (INPUT * 1)(*up)
+        if user32.SendInput(1, ctypes.byref(d), ctypes.sizeof(INPUT)) != 1:
+            return False
+        time.sleep(0.06)
+        return user32.SendInput(1, ctypes.byref(u), ctypes.sizeof(INPUT)) == 1
     mods = []
     if spec.mods & MOD_CONTROL:
         mods.append(VK_CONTROL)
@@ -692,7 +933,7 @@ def set_startup(
         arguments='"%s"' % str(script_path),
         working_dir=str(Path(script_path).resolve().parent),
         icon="%s,0" % icon_path,
-        description="Persian voice typing (offline, TinyASR)",
+        description="Persian voice typing (offline, Shenava Rizeh)",
     )
     return ok and lnk.exists()
 

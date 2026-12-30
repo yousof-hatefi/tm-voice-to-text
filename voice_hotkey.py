@@ -4,9 +4,10 @@
 
 A small always-on-top pill for Windows, completely offline:
 
-  * Global hotkey (default Ctrl+Alt+Q) starts a microphone recording;
-    pressing it again stops and transcribes the speech with the official
-    TinyASR WebAssembly engine (through asr_engine.js + Node.js).
+  * Global hotkey (default: one short tap of Right Ctrl) starts a microphone
+    recording; pressing it again stops and transcribes the speech with the
+    offline Shenava Rizeh 32M engine (through asr_engine.js + Node.js).
+    Custom key combinations such as Ctrl+Alt+Q remain supported.
   * The transcript is copied to the clipboard and automatically pasted into
     the window that was active when recording started (WhisperFlow-style).
   * Click the pill to start/stop, drag it anywhere, right-click for the menu
@@ -63,10 +64,15 @@ README_FILE = ROOT / "README-فارسی.txt"
 ICON_FILE = ROOT / "app.ico"
 
 APP_NAME = "تایپ صوتی فارسی"
-MUTEX_DEFAULT = "TMVoiceToTextWidget_v1"
+MUTEX_DEFAULT = "TMVoiceToTextWidget_v2"
 MIN_RECORD_SECONDS = 0.25
-DEFAULT_HOTKEY = "ctrl+alt+q"
+DEFAULT_HOTKEY = "rctrl"
 FALLBACK_HOTKEYS = ("ctrl+shift+space", "ctrl+alt+space", "ctrl+shift+f9")
+OLD_DEFAULT_HOTKEY = "ctrl+alt+q"
+
+THEMES_FILE = ROOT / "app" / "themes.json"
+DEFAULT_THEME = "kashi"
+DEFAULT_BASE = "dark"
 
 DEFAULT_CONFIG = {
     "hotkey": DEFAULT_HOTKEY,
@@ -74,17 +80,87 @@ DEFAULT_CONFIG = {
     "max_record_seconds": 120,
     "input_device": None,
     "language": "fa",
+    "theme": DEFAULT_THEME,
+    "base": DEFAULT_BASE,
 }
 
 # theme ---------------------------------------------------------------------
 CHROMA = "#010203"       # transparent key colour (never used in the pill)
-PILL = "#0F172A"
-BORDER = "#334155"
-TEXT = "#F8FAFC"
-MUTED = "#94A3B8"
-ACCENT = "#2563EB"
-FIELD = "#1E293B"
-WIN_BG = "#0B1220"
+
+_FALLBACK_PALETTE = {
+    "bg": "#08131F", "surface": "#0E2233", "surface_alt": "#153149", "border": "#2A4C63",
+    "text": "#F1F7FA", "muted": "#9BB7C8", "faint": "#5F8197", "accent": "#22B8CF",
+    "accent_2": "#3DD6EA", "on_accent": "#04222B", "field": "#10283C", "field_border": "#2A4C63",
+    "chip_bg": "#14324A", "chip_border": "#2E5A78", "chip_text": "#E6F4F8", "live": "#D14343",
+    "live_soft": "#FECACA", "success": "#34D399", "success_soft": "#6EE7B7", "info": "#38BDF8",
+    "info_soft": "#7DD3FC", "info_bg": "#0C4A6E", "info_border": "#1D4ED8", "error": "#EF4444",
+    "error_soft": "#FCA5A5", "hl": "#5B4A1F", "glow": "#22B8CF", "pattern": "#D9A441",
+    "pattern_soft": "#163A52", "shadow": "rgba(0, 0, 0, 0.45)",
+}
+_THEMES_CACHE: dict | None = None
+
+
+def load_themes(path: Path | None = None) -> dict:
+    """Load app/themes.json (shared by the widget and the offline web app)."""
+    global _THEMES_CACHE
+    if path is None and _THEMES_CACHE is not None:
+        return _THEMES_CACHE
+    p = Path(path) if path is not None else THEMES_FILE
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+        if not isinstance(data, dict) or not isinstance(data.get("themes"), list) or not data["themes"]:
+            raise ValueError("invalid themes file")
+    except Exception as exc:
+        log("themes not readable, using fallback: %r" % (exc,))
+        data = {
+            "version": 1,
+            "default": {"theme": DEFAULT_THEME, "base": DEFAULT_BASE},
+            "themes": [{
+                "id": DEFAULT_THEME, "name": "کاشی ایرانی", "tagline": "", "motif": "kashi",
+                "bases": {"dark": dict(_FALLBACK_PALETTE), "light": dict(_FALLBACK_PALETTE)},
+            }],
+        }
+    if path is None:
+        _THEMES_CACHE = data
+    return data
+
+
+def theme_ids(themes: dict | None = None) -> list[str]:
+    data = themes or load_themes()
+    return [str(t.get("id")) for t in data.get("themes", []) if isinstance(t, dict) and t.get("id")]
+
+
+def get_theme(themes: dict, theme_id: str) -> dict:
+    for t in themes.get("themes", []):
+        if isinstance(t, dict) and t.get("id") == theme_id:
+            return t
+    return themes["themes"][0]
+
+
+def normalize_theme(theme, base, themes: dict | None = None) -> tuple[str, str]:
+    data = themes or load_themes()
+    ids = theme_ids(data)
+    t = str(theme or "").strip().lower()
+    if t not in ids:
+        t = str((data.get("default") or {}).get("theme") or ids[0])
+        if t not in ids:
+            t = ids[0]
+    b = str(base or "").strip().lower()
+    if b not in ("dark", "light"):
+        b = str((data.get("default") or {}).get("base") or DEFAULT_BASE)
+        if b not in ("dark", "light"):
+            b = "light" if "dark" not in get_theme(data, t).get("bases", {}) else "dark"
+    return t, b
+
+
+def theme_palette(themes: dict, theme_id: str, base: str) -> dict:
+    theme_id, base = normalize_theme(theme_id, base, themes)
+    theme = get_theme(themes, theme_id)
+    palette = dict(_FALLBACK_PALETTE)
+    raw = (theme.get("bases") or {}).get(base) or {}
+    if isinstance(raw, dict):
+        palette.update({k: v for k, v in raw.items() if isinstance(v, str)})
+    return palette
 
 
 class UserError(Exception):
@@ -139,12 +215,33 @@ def save_json_atomic(path: Path, data) -> bool:
 
 
 def load_config(path: Path) -> dict:
+    """Load voice-config.json, migrating the v1 default hotkey to Right Ctrl.
+
+    * missing or old-default ``ctrl+alt+q`` -> single-tap ``rctrl``
+    * any other custom hotkey is preserved untouched
+    * missing/invalid ``theme`` and ``base`` fall back to کاشی ایرانی / تیره
+    The migrated file is written back so the change survives the next launch.
+    """
     cfg = dict(DEFAULT_CONFIG)
+    dirty = False
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
         if isinstance(data, dict):
-            if isinstance(data.get("hotkey"), str) and data["hotkey"].strip():
-                cfg["hotkey"] = data["hotkey"].strip()
+            raw_hotkey = data.get("hotkey")
+            if isinstance(raw_hotkey, str) and raw_hotkey.strip():
+                hotkey = raw_hotkey.strip()
+                try:
+                    hotkey = voice_win.parse_hotkey(hotkey).canonical
+                except ValueError:
+                    pass  # leave invalid custom value for the widget to report/reset
+                if hotkey == OLD_DEFAULT_HOTKEY:
+                    hotkey = DEFAULT_HOTKEY
+                cfg["hotkey"] = hotkey
+                if hotkey != raw_hotkey:
+                    dirty = True
+            else:
+                cfg["hotkey"] = DEFAULT_HOTKEY
+                dirty = True
             if isinstance(data.get("auto_paste"), bool):
                 cfg["auto_paste"] = data["auto_paste"]
             if isinstance(data.get("max_record_seconds"), (int, float)):
@@ -155,6 +252,12 @@ def load_config(path: Path) -> dict:
                 cfg["input_device"] = None
             if isinstance(data.get("language"), str) and data["language"].strip():
                 cfg["language"] = data["language"].strip()
+            theme, base = normalize_theme(data.get("theme"), data.get("base"), load_themes())
+            cfg["theme"], cfg["base"] = theme, base
+            if data.get("theme") != theme or data.get("base") != base:
+                dirty = True
+            if dirty:
+                save_json_atomic(path, cfg)
     except FileNotFoundError:
         pass
     except Exception as exc:
@@ -239,6 +342,12 @@ class VoiceWidget:
         self._engine_ready = bool(self.node_path and ENGINE_JS.is_file())
         self._engine_error = "موتور تبدیل (Node.js یا asr_engine.js) پیدا نشد؛ نصب برنامه را بررسی کنید."
 
+        # theme / palette (4 themes x dark/light, shared with the web app)
+        self._themes = load_themes()
+        self._theme_id, self._base = normalize_theme(config.get("theme"), config.get("base"), self._themes)
+        self.theme_meta = get_theme(self._themes, self._theme_id)
+        self.palette = theme_palette(self._themes, self._theme_id, self._base)
+
         # runtime state
         self.state = "idle"                # idle | recording | processing | done | error
         self._gen = 0
@@ -263,6 +372,11 @@ class VoiceWidget:
         self._drag = None
         self._pos = [0, 0]
         self._settings_win: tk.Toplevel | None = None
+        self._settings_theme = self._theme_id
+        self._settings_base = self._base
+        self._settings_original = (self._theme_id, self._base)
+        self._settings_draft: dict | None = None
+        self._hk_hint_kind = "muted"
         self._menu = None
         self._menu_startup_var: tk.BooleanVar | None = None
         self._hotkey_listener = None
@@ -313,10 +427,10 @@ class VoiceWidget:
             self._flash_notice(*self._init_notice, seconds=7.0)
         elif self._init_error:
             self._set_error(self._init_error, seconds=9.0)
-        log("widget ready (state=%s, hotkey=%s, auto_paste=%s, node=%s, sim=%s)" % (
+        log("widget ready (state=%s, hotkey=%s, auto_paste=%s, theme=%s/%s, node=%s, sim=%s)" % (
             self.state,
             self._active_spec.canonical if self._active_spec else "none",
-            config.get("auto_paste"), self.node_path or "missing",
+            config.get("auto_paste"), self._theme_id, self._base, self.node_path or "missing",
             "yes" if self._sim_audio is not None else "no",
         ))
         self.root.after(33, self._pump)
@@ -447,6 +561,22 @@ class VoiceWidget:
             )
 
     # ------------------------------------------------------------- drawing
+    def _p(self, key: str) -> str:
+        return self.palette.get(key) or _FALLBACK_PALETTE.get(key, "#000000")
+
+    @staticmethod
+    def _luminance(hex_color: str) -> float:
+        try:
+            rgb = [int(hex_color[i:i + 2], 16) / 255.0 for i in (1, 3, 5)]
+            lin = [c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4 for c in rgb]
+            return 0.2126 * lin[0] + 0.7152 * lin[1] + 0.0722 * lin[2]
+        except Exception:
+            return 0.0
+
+    def _ink_on(self, bg: str) -> str:
+        """Pick white or a very dark ink, whichever contrasts better with bg."""
+        return "#FFFFFF" if self._luminance(bg) <= 0.18 else "#0A141C"
+
     def _round_rect(self, x0, y0, x1, y1, r, **kwargs):
         r = max(0.0, min(float(r), (x1 - x0) / 2.0, (y1 - y0) / 2.0))
         seg = 9
@@ -479,25 +609,96 @@ class VoiceWidget:
                 hi = mid - 1
         return (text[:lo].rstrip() + "…") if lo > 0 else "…"
 
-    def _draw_mic(self, cx: float, cy: float) -> None:
+    def _draw_mic(self, cx: float, cy: float, color: str = "#FFFFFF") -> None:
         c = self.canvas
-        self._round_rect(cx - 5, cy - 13, cx + 5, cy + 3, 5, fill="#FFFFFF", outline="")
-        self.canvas.create_line(
+        self._round_rect(cx - 5, cy - 13, cx + 5, cy + 3, 5, fill=color, outline="")
+        c.create_line(
             cx - 9, cy - 1, cx - 9, cy + 3, cx - 5, cy + 8, cx, cy + 10,
             cx + 5, cy + 8, cx + 9, cy + 3, cx + 9, cy - 1,
-            smooth=True, width=2.2, fill="#FFFFFF", capstyle=tk.ROUND, joinstyle=tk.ROUND,
+            smooth=True, width=2.2, fill=color, capstyle=tk.ROUND, joinstyle=tk.ROUND,
         )
-        c.create_line(cx, cy + 10, cx, cy + 14, width=2.2, fill="#FFFFFF", capstyle=tk.ROUND)
-        c.create_line(cx - 5, cy + 14, cx + 5, cy + 14, width=2.2, fill="#FFFFFF", capstyle=tk.ROUND)
+        c.create_line(cx, cy + 10, cx, cy + 14, width=2.2, fill=color, capstyle=tk.ROUND)
+        c.create_line(cx - 5, cy + 14, cx + 5, cy + 14, width=2.2, fill=color, capstyle=tk.ROUND)
 
-    def _draw_check(self, cx: float, cy: float) -> None:
+    def _draw_check(self, cx: float, cy: float, color: str = "#FFFFFF") -> None:
         self.canvas.create_line(cx - 8, cy, cx - 2, cy + 6, cx + 9, cy - 7,
-                                width=2.8, fill="#FFFFFF", capstyle=tk.ROUND, joinstyle=tk.ROUND)
+                                width=2.8, fill=color, capstyle=tk.ROUND, joinstyle=tk.ROUND)
 
-    def _draw_bang(self, cx: float, cy: float) -> None:
-        self.canvas.create_line(cx, cy - 9, cx, cy + 2, width=2.8, fill="#FFFFFF", capstyle=tk.ROUND)
-        self.canvas.create_oval(cx - 1.8, cy + 6, cx + 1.8, cy + 9.6, fill="#FFFFFF", outline="")
-        # (coordinates above draw a tiny dot just below the stroke)
+    def _draw_bang(self, cx: float, cy: float, color: str = "#FFFFFF") -> None:
+        self.canvas.create_line(cx, cy - 9, cx, cy + 2, width=2.8, fill=color, capstyle=tk.ROUND)
+        self.canvas.create_oval(cx - 1.8, cy + 6, cx + 1.8, cy + 9.6, fill=color, outline="")
+
+    def _draw_star8(self, cx: float, cy: float, r: float, fill: str, inner: float = 0.46) -> None:
+        pts: list[float] = []
+        for i in range(16):
+            a = -math.pi / 2 + i * math.pi / 8
+            rr = r if i % 2 == 0 else r * inner
+            pts.extend((cx + rr * math.cos(a), cy + rr * math.sin(a)))
+        self.canvas.create_polygon(pts, fill=fill, outline="")
+
+    def _draw_diamond(self, cx: float, cy: float, rx: float, ry: float, fill: str) -> None:
+        self.canvas.create_polygon(cx, cy - ry, cx + rx, cy, cx, cy + ry, cx - rx, cy,
+                                   fill=fill, outline="")
+
+    def _draw_snowflake(self, cx: float, cy: float, r: float, color: str) -> None:
+        c = self.canvas
+        for k in range(3):
+            a = k * math.pi / 3 + math.pi / 6
+            dx, dy = r * math.cos(a), r * math.sin(a)
+            c.create_line(cx - dx, cy - dy, cx + dx, cy + dy, fill=color, width=1.2, capstyle=tk.ROUND)
+        for k in range(6):
+            a = k * math.pi / 3 + math.pi / 6
+            bx, by = cx + math.cos(a) * r * 0.62, cy + math.sin(a) * r * 0.62
+            for s in (-1, 1):
+                b = a + s * math.pi / 3
+                c.create_line(bx, by, bx + math.cos(b) * r * 0.3, by + math.sin(b) * r * 0.3,
+                              fill=color, width=1.0, capstyle=tk.ROUND)
+
+    def _draw_pine(self, cx: float, cy: float, h: float, fill: str, trunk: str) -> None:
+        c = self.canvas
+        w = h * 0.64
+        c.create_polygon(cx, cy - h * 0.55, cx - w * 0.55, cy - h * 0.02, cx + w * 0.55, cy - h * 0.02,
+                         fill=fill, outline="")
+        c.create_polygon(cx, cy - h * 0.30, cx - w * 0.42, cy + h * 0.14, cx + w * 0.42, cy + h * 0.14,
+                         fill=fill, outline="")
+        c.create_rectangle(cx - w * 0.09, cy + h * 0.14, cx + w * 0.09, cy + h * 0.34, fill=trunk, outline="")
+
+    def _draw_pill_motif(self) -> None:
+        """Subtle static decoration for the active theme, drawn behind the content."""
+        c = self.canvas
+        soft, strong = self._p("pattern_soft"), self._p("pattern")
+        motif = str(self.theme_meta.get("motif") or self._theme_id)
+        by = self.H - 14.0
+        if motif == "kashi":
+            for i in range(8):
+                x = 34.0 + i * 18.0
+                if i in (2, 5):
+                    self._draw_star8(x, by, 4.6, strong)
+                else:
+                    self._draw_diamond(x, by, 3.2, 3.2, soft)
+            c.create_line(26, self.H - 9, 168, self.H - 9, fill=soft, width=1)
+        elif motif == "kaghaz":
+            for y in (self.H - 19, self.H - 8):
+                c.create_line(26, y, self.W - 96, y, fill=soft, width=1)
+            pts: list[float] = []
+            for i in range(14):
+                pts.extend((32.0 + i * 6.4, self.H - 13.5 + 2.0 * math.sin(i * 0.7)))
+            c.create_line(*pts, fill=strong, width=1.4, smooth=True, capstyle=tk.ROUND)
+            c.create_oval(104, self.H - 16.5, 109, self.H - 11.5, fill=strong, outline="")
+        elif motif == "karbon":
+            y0, y1, span = self.H - 24.0, self.H - 9.0, 14.0
+            x = 26.0
+            while x < 168.0:
+                c.create_line(x, y0, x + span / 2.0, y1, fill=soft, width=1)
+                c.create_line(x + span / 2.0, y1, x + span, y0, fill=soft, width=1)
+                x += span
+            c.create_line(26, y1 + 2.0, 168, y1 + 2.0, fill=strong, width=1)
+        elif motif == "christmas":
+            for i, x in enumerate((34.0, 58.0, 82.0)):
+                self._draw_snowflake(x, by, 5.2, strong if i == 1 else soft)
+            self._draw_pine(112.0, by - 1.0, 14.0, soft, strong)
+            self._draw_star8(138.0, by, 3.6, strong)
+            c.create_line(28, self.H - 8.8, 154, self.H - 8.8, fill=soft, width=1)
 
     def _render(self) -> None:
         if self._closing:
@@ -508,108 +709,121 @@ class VoiceWidget:
         except tk.TclError:
             return
         W, H, PAD = self.W, self.H, 6
-        # pill background
-        self._round_rect(PAD, PAD, W - PAD, H - PAD, 34, fill=PILL, outline=BORDER, width=1)
+        p = self._p
+        # pill background + static theme motif
+        self._round_rect(PAD, PAD, W - PAD, H - PAD, 34, fill=p("surface"), outline=p("border"), width=1)
+        self._draw_pill_motif()
         cx, cy, R = W - PAD - 38, H / 2.0, 22.0
         tx = cx - R - 14
         state = self.state
 
         # icon circle ------------------------------------------------
         if state == "idle":
-            c.create_oval(cx - R, cy - R, cx + R, cy + R, fill=ACCENT, outline="")
-            self._draw_mic(cx, cy)
+            c.create_oval(cx - R, cy - R, cx + R, cy + R, fill=p("accent"), outline="")
+            self._draw_mic(cx, cy, self._ink_on(p("accent")))
             self._render_idle(tx)
         elif state == "recording":
             pulse = 0.5 + 0.5 * math.sin(self._phase * 2.0 * math.pi / 1.05)
             ring_r = R + 4 + pulse * 5
-            ring_col = _mix_hex("#7F1D1D", "#F87171", pulse)
+            ring_col = _mix_hex(p("surface_alt"), p("live"), 0.35 + 0.65 * pulse)
             c.create_oval(cx - ring_r, cy - ring_r, cx + ring_r, cy + ring_r,
                           outline=ring_col, width=2)
-            c.create_oval(cx - R, cy - R, cx + R, cy + R, fill="#DC2626", outline="")
-            self._round_rect(cx - 5, cy - 5, cx + 5, cy + 5, 2.5, fill="#FFFFFF", outline="")
+            c.create_oval(cx - R, cy - R, cx + R, cy + R, fill=p("live"), outline="")
+            self._round_rect(cx - 5, cy - 5, cx + 5, cy + 5, 2.5, fill=self._ink_on(p("live")), outline="")
             self._render_recording(tx, cy)
         elif state == "processing":
-            c.create_oval(cx - R, cy - R, cx + R, cy + R, fill="#0C4A6E", outline="#1D4ED8", width=1)
+            c.create_oval(cx - R, cy - R, cx + R, cy + R, fill=p("info_bg"), outline=p("info_border"), width=1)
             c.create_oval(cx - R + 6, cy - R + 6, cx + R - 6, cy + R - 6,
-                          outline="#1E3A5F", width=3.2)
+                          outline=p("surface_alt"), width=3.2)
             start = (self._phase * 250.0) % 360.0
             c.create_arc(cx - R + 6, cy - R + 6, cx + R - 6, cy + R - 6,
                          start=start, extent=105, style=tk.ARC,
-                         outline="#38BDF8", width=3.2)
+                         outline=p("info"), width=3.2)
             self._render_processing(tx, cy)
         elif state == "done":
-            color = "#16A34A" if self.done_icon == "ok" else ACCENT
-            c.create_oval(cx - R, cy - R, cx + R, cy + R, fill=color, outline="")
+            fill = p("success") if self.done_icon == "ok" else p("accent")
+            ink = self._ink_on(fill)
+            c.create_oval(cx - R, cy - R, cx + R, cy + R, fill=fill, outline="")
             if self.done_icon == "ok":
-                self._draw_check(cx, cy)
+                self._draw_check(cx, cy, ink)
             else:
-                c.create_text(cx, cy - 0.5, text="i", fill="#FFFFFF", font=self.f_icon)
+                c.create_text(cx, cy - 0.5, text="i", fill=ink, font=self.f_icon)
             self._render_done(tx)
         else:  # error
-            c.create_oval(cx - R, cy - R, cx + R, cy + R, fill="#B91C1C", outline="")
-            self._draw_bang(cx, cy)
+            c.create_oval(cx - R, cy - R, cx + R, cy + R, fill=p("error"), outline="")
+            self._draw_bang(cx, cy, self._ink_on(p("error")))
             self._render_error(tx)
+
+    def _active_is_tap(self) -> bool:
+        spec = self._active_spec or self._requested_spec
+        return bool(spec is not None and getattr(spec, "tap_only", False))
 
     def _render_idle(self, tx: float) -> None:
         c = self.canvas
+        p = self._p
         spec = self._active_spec or self._requested_spec
         chip = spec.display if spec is not None else "—"
-        c.create_text(tx, 31, text="تایپ صوتی فارسی", anchor="e", fill=TEXT, font=self.f_title)
+        c.create_text(tx, 31, text="تایپ صوتی فارسی", anchor="e", fill=p("text"), font=self.f_title)
         if self._active_spec is not None:
-            sub = "کلید میانبر را بزنید و صحبت کنید"
+            if self._active_is_tap():
+                sub = "یک ضربهٔ کوتاه Right Ctrl بزنید و صحبت کنید"
+            else:
+                sub = "کلید میانبر را بزنید و صحبت کنید"
         else:
             sub = "برای تنظیم، راست‌کلیک کنید"
-        c.create_text(tx, 52, text=sub, anchor="e", fill=MUTED, font=self.f_sub)
+        c.create_text(tx, 52, text=sub, anchor="e", fill=p("muted"), font=self.f_sub)
         # hotkey chip on the left
         chip_w = max(92.0, float(self.f_chip.measure(chip)) + 28.0)
-        x0, x1 = 24.0, min(24.0 + chip_w, 162.0)
-        self._round_rect(x0, 25, x1, 57, 12, fill="#18243B", outline="#334155", width=1)
+        x0, x1 = 24.0, min(24.0 + chip_w, 178.0)
+        self._round_rect(x0, 25, x1, 57, 12, fill=p("chip_bg"), outline=p("chip_border"), width=1)
         c.create_text((x0 + x1) / 2.0, 41, text=chip, anchor="center",
-                      fill="#E2E8F0" if self._active_spec is not None else "#F87171",
+                      fill=p("chip_text") if self._active_spec is not None else p("error_soft"),
                       font=self.f_chip)
 
     def _render_recording(self, tx: float, cy: float) -> None:
         c = self.canvas
-        c.create_text(tx, 31, text="در حال ضبط صدا…", anchor="e", fill=TEXT, font=self.f_title)
-        c.create_text(tx, 52, text="برای پایان، دوباره کلید را بزنید", anchor="e",
-                      fill=MUTED, font=self.f_sub)
+        p = self._p
+        c.create_text(tx, 31, text="در حال ضبط صدا…", anchor="e", fill=p("text"), font=self.f_title)
+        stop_sub = "برای پایان، دوباره Right Ctrl را بزنید" if self._active_is_tap() else "برای پایان، دوباره کلید میانبر را بزنید"
+        c.create_text(tx, 52, text=stop_sub, anchor="e", fill=p("muted"), font=self.f_sub)
         bars = self._bars[-(14):]
         if len(bars) < 14:
             bars = [0.0] * (14 - len(bars)) + bars
         for i, v in enumerate(bars):
             x = 27.0 + i * 6.6
-            h = 5.0 + 27.0 * clamp(v, 0.0, 1.0)
-            col = "#FECACA" if i == len(bars) - 1 else "#F87171"
-            c.create_line(x, cy - h / 2.0, x, cy + h / 2.0, width=3.4,
-                          fill=col, capstyle=tk.ROUND)
+            h = 5.0 + 24.0 * clamp(v, 0.0, 1.0)
+            col = p("live_soft") if i == len(bars) - 1 else p("live")
+            c.create_line(x, cy - h / 2.0, x, cy + h / 2.0, width=3.4, fill=col, capstyle=tk.ROUND)
         elapsed = max(0.0, time.perf_counter() - self._rec_start)
-        c.create_text(165, cy + 1, text=fmt_time(elapsed), anchor="e",
-                      fill=TEXT, font=self.f_timer)
+        c.create_text(165, cy + 1, text=fmt_time(elapsed), anchor="e", fill=p("text"), font=self.f_timer)
 
     def _render_processing(self, tx: float, cy: float) -> None:
         c = self.canvas
-        c.create_text(tx, 31, text="در حال تبدیل به متن…", anchor="e", fill=TEXT, font=self.f_title)
-        c.create_text(tx, 52, text="موتور آفلاین TinyASR در حال کار است", anchor="e",
-                      fill=MUTED, font=self.f_sub)
+        p = self._p
+        c.create_text(tx, 31, text="در حال تبدیل به متن…", anchor="e", fill=p("text"), font=self.f_title)
+        c.create_text(tx, 52, text="موتور آفلاین Shenava Rizeh در حال کار است", anchor="e",
+                      fill=p("muted"), font=self.f_sub)
         for i, x in enumerate((70.0, 82.0, 94.0)):
             dy = 4.5 * math.sin(self._phase * 7.0 - i * 1.15)
             c.create_oval(x - 4, cy - 4 + dy, x + 4, cy + 4 + dy,
-                          fill="#60A5FA" if i == 0 else "#38BDF8", outline="")
+                          fill=p("info") if i == 0 else p("info_soft"), outline="")
 
     def _render_done(self, tx: float) -> None:
         c = self.canvas
+        p = self._p
         title = self._fit_text(self.done_title, self.f_done, tx - 24)
         note = self._fit_text(self.done_note, self.f_sub, tx - 24)
-        c.create_text(tx, 31, text=title, anchor="e", fill=TEXT, font=self.f_done)
-        note_col = "#86EFAC" if self.done_icon == "ok" else "#93C5FD"
+        c.create_text(tx, 31, text=title, anchor="e", fill=p("text"), font=self.f_done)
+        note_col = p("success_soft") if self.done_icon == "ok" else p("info_soft")
         c.create_text(tx, 52, text=note, anchor="e", fill=note_col, font=self.f_sub)
 
     def _render_error(self, tx: float) -> None:
         c = self.canvas
-        c.create_text(tx, 31, text="انجام نشد", anchor="e", fill=TEXT, font=self.f_title)
+        p = self._p
+        c.create_text(tx, 31, text="انجام نشد", anchor="e", fill=p("text"), font=self.f_title)
         msg = self._fit_text(self.error_msg, self.f_sub, tx - 24)
-        c.create_text(tx, 52, text=msg, anchor="e", fill="#FCA5A5", font=self.f_sub)
-        c.create_text(26, 41, text="راست‌کلیک = منو", anchor="w", fill=MUTED, font=self.f_tiny)
+        c.create_text(tx, 52, text=msg, anchor="e", fill=p("error_soft"), font=self.f_sub)
+        c.create_text(26, 41, text="راست‌کلیک = منو", anchor="w", fill=p("muted"), font=self.f_tiny)
 
     # -------------------------------------------------------- state changes
     def _set_idle(self) -> None:
@@ -1080,12 +1294,38 @@ class VoiceWidget:
                 self._settings_win = None
         self._settings_resume_spec = self._active_spec or self._requested_spec
         self._stop_hotkey()
+        initial_spec = self._settings_resume_spec or self._requested_spec
+        self._settings_theme, self._settings_base = self._theme_id, self._base
+        self._settings_original = (self._theme_id, self._base)
+        self._settings_draft = {
+            "pending_spec": initial_spec,
+            "initial_spec": initial_spec,
+            "hk_text": initial_spec.display if initial_spec else "—",
+            "hint": "روی کادر بالا کلیک کنید و ترکیب دلخواه را فشار دهید؛ مثلاً Ctrl+Alt+Q — یا یک ضربهٔ کوتاه Right Ctrl",
+            "hint_kind": "muted",
+            "auto": bool(self.config.get("auto_paste", True)),
+            "startup": bool(voice_win.startup_enabled()),
+            "max": str(int(self.config.get("max_record_seconds") or 120)),
+            "device_label": None,
+        }
+        self._build_settings_window()
+        log("settings dialog opened")
+
+    def _build_settings_window(self) -> None:
+        draft = self._settings_draft
+        if draft is None:
+            return
+        pal = self.palette
+        bg, surface, surface_alt = pal["bg"], pal["surface"], pal["surface_alt"]
+        border, text, muted = pal["border"], pal["text"], pal["muted"]
+        field, field_border = pal["field"], pal["field_border"]
+        accent, accent_2, on_accent = pal["accent"], pal["accent_2"], pal["on_accent"]
 
         win = tk.Toplevel(self.root)
         self._settings_win = win
         win.withdraw()
         win.title("تنظیمات " + APP_NAME)
-        win.configure(bg=WIN_BG)
+        win.configure(bg=bg)
         win.resizable(False, False)
         try:
             win.attributes("-topmost", True)
@@ -1099,113 +1339,171 @@ class VoiceWidget:
         win.protocol("WM_DELETE_WINDOW", self._settings_cancel)
         win.bind("<Escape>", lambda e: self._settings_cancel())
 
-        main = tk.Frame(win, bg=WIN_BG, padx=24, pady=18)
+        tk.Frame(win, bg=accent, height=4).pack(fill="x")
+        main = tk.Frame(win, bg=bg, padx=22, pady=14)
         main.pack(fill="both", expand=True)
         fl_title = tkfont.Font(family="Segoe UI", size=14, weight="bold")
         fl_label = tkfont.Font(family="Segoe UI", size=10, weight="bold")
         fl_norm = tkfont.Font(family="Segoe UI", size=10)
         fl_small = tkfont.Font(family="Segoe UI", size=9)
 
-        tk.Label(main, text="تنظیمات تایپ صوتی فارسی", font=fl_title, bg=WIN_BG, fg=TEXT,
+        tk.Label(main, text="تنظیمات تایپ صوتی فارسی", font=fl_title, bg=bg, fg=text,
                  anchor="e").pack(fill="x")
-        tk.Label(main, text="تغییرات پس از زدن دکمهٔ «ذخیره» اعمال می‌شوند.", font=fl_small,
-                 bg=WIN_BG, fg=MUTED, anchor="e").pack(fill="x", pady=(2, 14))
+        tk.Label(main, text="تغییرات پس از زدن دکمهٔ «ذخیره» اعمال می‌شوند؛ پوسته فوراً پیش‌نمایش داده می‌شود.",
+                 font=fl_small, bg=bg, fg=muted, anchor="e").pack(fill="x", pady=(2, 10))
 
         # --- hotkey ---------------------------------------------------------
-        row = tk.Frame(main, bg=WIN_BG)
-        row.pack(fill="x", pady=(0, 5))
-        tk.Label(row, text="کلید میانبر:", font=fl_label, bg=WIN_BG, fg=TEXT).pack(side="right")
-        initial_spec = self._settings_resume_spec or self._requested_spec
-        self._settings_initial_spec = initial_spec
+        row = tk.Frame(main, bg=bg)
+        row.pack(fill="x", pady=(0, 4))
+        tk.Label(row, text="کلید میانبر:", font=fl_label, bg=bg, fg=text).pack(side="right")
+        initial_spec = draft.get("pending_spec") or draft.get("initial_spec")
+        self._settings_initial_spec = draft.get("initial_spec")
         self._pending_spec = initial_spec
-        self._hk_var = tk.StringVar(value=initial_spec.display if initial_spec else "—")
+        self._hk_var = tk.StringVar(value=str(draft.get("hk_text") or (initial_spec.display if initial_spec else "—")))
         self._hk_entry = tk.Entry(
-            row, textvariable=self._hk_var, font=("Segoe UI", 11, "bold"), bg=FIELD, fg="#FFFFFF",
-            readonlybackground=FIELD, insertbackground="#FFFFFF", relief="flat", justify="center",
+            row, textvariable=self._hk_var, font=("Segoe UI", 11, "bold"), bg=field, fg=text,
+            readonlybackground=field, insertbackground=text, relief="flat", justify="center",
             width=26, state="readonly", cursor="hand2", highlightthickness=1,
-            highlightbackground=BORDER, highlightcolor="#3B82F6",
+            highlightbackground=field_border, highlightcolor=accent,
         )
-        self._hk_entry.pack(side="left", ipady=7)
+        self._hk_entry.pack(side="left", ipady=6)
         self._hk_entry.bind("<KeyPress>", self._on_hotkey_capture)
         self._hk_entry.bind("<Button-1>", lambda e: self._hk_entry.focus_set())
         self._hk_hint = tk.Label(
-            main, text="روی کادر بالا کلیک کنید و ترکیب دلخواه را فشار دهید؛ مثلاً Ctrl+Alt+Q",
-            font=fl_small, bg=WIN_BG, fg=MUTED, anchor="e", justify="right", wraplength=590,
+            main, text=str(draft.get("hint") or ""), font=fl_small, bg=bg, fg=muted,
+            anchor="e", justify="right", wraplength=640,
         )
-        self._hk_hint.pack(fill="x", pady=(0, 10))
+        self._hk_hint.pack(fill="x", pady=(0, 8))
+        self._set_hk_hint(str(draft.get("hint") or ""), str(draft.get("hint_kind") or "muted"))
+
+        # --- theme picker (2x2 grid) + dark/light toggle --------------------
+        head = tk.Frame(main, bg=bg)
+        head.pack(fill="x", pady=(2, 3))
+        tk.Label(head, text="پوسته:", font=fl_label, bg=bg, fg=text).pack(side="right")
+        tk.Label(head, text="۴ پوسته × ۲ پایهٔ تیره و روشن", font=fl_small, bg=bg, fg=muted).pack(side="right", padx=(0, 8))
+        grid = tk.Frame(main, bg=bg)
+        grid.pack(fill="x")
+        grid.columnconfigure(0, weight=1, uniform="themes")
+        grid.columnconfigure(1, weight=1, uniform="themes")
+
+        def bind_card(widget, target):
+            widget.bind("<Button-1>", lambda e, t=target: self._on_theme_card(t))
+            for child in widget.winfo_children():
+                bind_card(child, target)
+
+        for idx, theme in enumerate(self._themes.get("themes", [])):
+            tid = str(theme.get("id") or "")
+            selected = tid == self._settings_theme
+            card_bg = surface_alt if selected else surface
+            card = tk.Frame(grid, bg=card_bg, highlightthickness=2,
+                            highlightbackground=accent if selected else border, padx=10, pady=6, cursor="hand2")
+            r, c = divmod(idx, 2)
+            card.grid(row=r, column=1 - c, sticky="nsew", padx=4, pady=4)
+            tpal = theme_palette(self._themes, tid, self._settings_base)
+            top = tk.Frame(card, bg=card_bg)
+            top.pack(fill="x")
+            tk.Label(top, text=str(theme.get("name") or tid), font=fl_label, bg=card_bg, fg=text,
+                     anchor="e").pack(side="right")
+            if selected:
+                tk.Label(top, text="✓", font=fl_label, bg=card_bg, fg=accent).pack(side="left")
+            tk.Label(card, text=str(theme.get("tagline") or ""), font=fl_small, bg=card_bg, fg=muted,
+                     anchor="e", justify="right", wraplength=290).pack(fill="x", pady=(0, 5))
+            sw = tk.Frame(card, bg=card_bg)
+            sw.pack(fill="x")
+            for key in ("bg", "surface_alt", "accent", "pattern", "live"):
+                box = tk.Frame(sw, bg=tpal.get(key, "#000000"), width=28, height=9,
+                               highlightthickness=1, highlightbackground=tpal.get("border", border))
+                box.pack(side="right", padx=(4, 0))
+                box.pack_propagate(False)
+            bind_card(card, tid)
+
+        base_row = tk.Frame(main, bg=bg)
+        base_row.pack(fill="x", pady=(4, 6))
+        tk.Label(base_row, text="پایهٔ رنگ:", font=fl_norm, bg=bg, fg=text).pack(side="right")
+        for value, label in (("dark", "تیره"), ("light", "روشن")):
+            chosen = value == self._settings_base
+            btn = tk.Button(
+                base_row, text=label, command=lambda v=value: self._on_base_change(v), font=fl_label,
+                bg=accent if chosen else field, fg=on_accent if chosen else text,
+                activebackground=accent_2 if chosen else surface_alt,
+                activeforeground=on_accent if chosen else text,
+                relief="flat", bd=0, padx=20, pady=4, cursor="hand2", highlightthickness=0,
+            )
+            btn.pack(side="right", padx=(8, 0))
 
         # --- checkboxes -----------------------------------------------------
-        def make_check(text: str, var: tk.BooleanVar) -> tk.Checkbutton:
+        def make_check(text_: str, var: tk.BooleanVar) -> tk.Checkbutton:
             return tk.Checkbutton(
-                main, text=text, variable=var, font=fl_norm, bg=WIN_BG, fg=TEXT,
-                activebackground=WIN_BG, activeforeground=TEXT, selectcolor=FIELD,
-                highlightthickness=0, bd=0, anchor="e", justify="right", padx=0, pady=5,
+                main, text=text_, variable=var, font=fl_norm, bg=bg, fg=text,
+                activebackground=bg, activeforeground=text, selectcolor=field,
+                highlightthickness=0, bd=0, anchor="e", justify="right", padx=0, pady=4,
                 cursor="hand2",
             )
 
-        self._auto_var = tk.BooleanVar(value=bool(self.config.get("auto_paste", True)))
+        self._auto_var = tk.BooleanVar(value=bool(draft.get("auto", True)))
         make_check("متن پس از تبدیل، به‌صورت خودکار در پنجرهٔ فعال تایپ (Paste) شود", self._auto_var).pack(fill="x")
-        self._startup_var = tk.BooleanVar(value=voice_win.startup_enabled())
-        make_check("اجرا با شروع ویندوز (همیشه در دسترس باشد)", self._startup_var).pack(fill="x", pady=(0, 8))
+        self._startup_var = tk.BooleanVar(value=bool(draft.get("startup", False)))
+        make_check("اجرا با شروع ویندوز (همیشه در دسترس باشد)", self._startup_var).pack(fill="x", pady=(0, 6))
 
         # --- max seconds ----------------------------------------------------
-        row = tk.Frame(main, bg=WIN_BG)
-        row.pack(fill="x", pady=(4, 8))
-        tk.Label(row, text="حداکثر مدت هر ضبط (ثانیه):", font=fl_norm, bg=WIN_BG, fg=TEXT).pack(side="right")
-        self._max_var = tk.StringVar(value=str(int(self.config.get("max_record_seconds") or 120)))
+        row = tk.Frame(main, bg=bg)
+        row.pack(fill="x", pady=(2, 6))
+        tk.Label(row, text="حداکثر مدت هر ضبط (ثانیه):", font=fl_norm, bg=bg, fg=text).pack(side="right")
+        self._max_var = tk.StringVar(value=str(draft.get("max") or "120"))
         spin = tk.Spinbox(
             row, from_=15, to=300, increment=15, textvariable=self._max_var, width=7,
-            font=("Segoe UI", 10), justify="center", bg=FIELD, fg=TEXT, buttonbackground="#334155",
-            relief="flat", insertbackground=TEXT, highlightthickness=1, highlightbackground=BORDER,
-            highlightcolor="#3B82F6",
+            font=("Segoe UI", 10), justify="center", bg=field, fg=text, buttonbackground=surface_alt,
+            relief="flat", insertbackground=text, highlightthickness=1, highlightbackground=field_border,
+            highlightcolor=accent,
         )
         spin.pack(side="left", ipady=2)
 
         # --- microphone -----------------------------------------------------
         devices = list_input_devices()
-        self._device_labels: list[str] = ["پیش‌فرض سیستم — توصیه‌شده"]
-        self._device_map: dict[str, int | None] = {self._device_labels[0]: None}
+        self._device_labels = ["پیش‌فرض سیستم — توصیه‌شده"]
+        self._device_map = {self._device_labels[0]: None}
         for d in devices:
             label = "%s — %s" % (d["name"], d["hostapi"]) if d.get("hostapi") else str(d["name"])
             if label in self._device_map:
                 label = "%s (%s)" % (label, d["index"])
             self._device_labels.append(label)
             self._device_map[label] = int(d["index"])
-        row = tk.Frame(main, bg=WIN_BG)
-        row.pack(fill="x", pady=(2, 4))
-        tk.Label(row, text="میکروفون:", font=fl_norm, bg=WIN_BG, fg=TEXT).pack(side="right")
-        current_label = self._device_labels[0]
-        configured = self.config.get("input_device")
-        if isinstance(configured, int):
-            for label, idx in self._device_map.items():
-                if idx == configured:
-                    current_label = label
-                    break
-        self._device_var = tk.StringVar(value=current_label)
+        want_label = draft.get("device_label")
+        if want_label not in self._device_map:
+            want_label = self._device_labels[0]
+            configured = self.config.get("input_device")
+            if isinstance(configured, int):
+                for label, idx in self._device_map.items():
+                    if idx == configured:
+                        want_label = label
+                        break
+        row = tk.Frame(main, bg=bg)
+        row.pack(fill="x", pady=(0, 2))
+        tk.Label(row, text="میکروفون:", font=fl_norm, bg=bg, fg=text).pack(side="right")
+        self._device_var = tk.StringVar(value=want_label)
         style = ttk.Style(win)
         try:
             style.theme_use("clam")
         except tk.TclError:
             pass
         style.configure(
-            "Voice.TCombobox", fieldbackground=FIELD, background="#334155", foreground=TEXT,
-            arrowcolor="#E2E8F0", bordercolor=BORDER, lightcolor=FIELD, darkcolor=FIELD,
-            selectbackground=FIELD, selectforeground=TEXT, padding=4,
+            "Voice.TCombobox", fieldbackground=field, background=surface_alt, foreground=text,
+            arrowcolor=text, bordercolor=field_border, lightcolor=field, darkcolor=field,
+            selectbackground=field, selectforeground=text, padding=4,
         )
         style.map(
             "Voice.TCombobox",
-            fieldbackground=[("readonly", FIELD)], foreground=[("readonly", TEXT)],
-            selectbackground=[("readonly", FIELD)], selectforeground=[("readonly", TEXT)],
-            bordercolor=[("focus", "#3B82F6")],
+            fieldbackground=[("readonly", field)], foreground=[("readonly", text)],
+            selectbackground=[("readonly", field)], selectforeground=[("readonly", text)],
+            bordercolor=[("focus", accent)],
         )
-        win.option_add("*TCombobox*Listbox.background", FIELD)
-        win.option_add("*TCombobox*Listbox.foreground", TEXT)
-        win.option_add("*TCombobox*Listbox.selectBackground", ACCENT)
-        win.option_add("*TCombobox*Listbox.selectForeground", "#FFFFFF")
+        win.option_add("*TCombobox*Listbox.background", field)
+        win.option_add("*TCombobox*Listbox.foreground", text)
+        win.option_add("*TCombobox*Listbox.selectBackground", accent)
+        win.option_add("*TCombobox*Listbox.selectForeground", on_accent)
         win.option_add("*TCombobox*Listbox.font", "Segoe UI 9")
         combo = ttk.Combobox(row, textvariable=self._device_var, values=self._device_labels,
-                             state="readonly", width=54, style="Voice.TCombobox",
-                             font=("Segoe UI", 9))
+                             state="readonly", width=54, style="Voice.TCombobox", font=("Segoe UI", 9))
         try:
             combo.configure(justify="right")
         except tk.TclError:
@@ -1213,46 +1511,100 @@ class VoiceWidget:
         combo.pack(side="left")
         tk.Label(
             main, text="اگر میکروفون انتخابی در دسترس نباشد، برنامه از میکروفون پیش‌فرض استفاده می‌کند.",
-            font=fl_small, bg=WIN_BG, fg=MUTED, anchor="e",
-        ).pack(fill="x", pady=(0, 4))
+            font=fl_small, bg=bg, fg=muted, anchor="e",
+        ).pack(fill="x", pady=(0, 2))
 
         # --- buttons --------------------------------------------------------
-        btns = tk.Frame(main, bg=WIN_BG)
-        btns.pack(fill="x", pady=(16, 0))
+        btns = tk.Frame(main, bg=bg)
+        btns.pack(fill="x", pady=(12, 0))
         save = tk.Button(
-            btns, text="ذخیره", command=self._settings_save, font=fl_label, bg=ACCENT, fg="#FFFFFF",
-            activebackground="#1D4ED8", activeforeground="#FFFFFF", relief="flat", bd=0,
-            padx=28, pady=8, cursor="hand2",
+            btns, text="ذخیره", command=self._settings_save, font=fl_label, bg=accent, fg=on_accent,
+            activebackground=accent_2, activeforeground=on_accent, relief="flat", bd=0,
+            padx=28, pady=7, cursor="hand2",
         )
         save.pack(side="right")
         cancel = tk.Button(
-            btns, text="انصراف", command=self._settings_cancel, font=fl_label, bg=FIELD, fg=TEXT,
-            activebackground="#334155", activeforeground="#FFFFFF", relief="flat", bd=0,
-            padx=22, pady=8, cursor="hand2",
+            btns, text="انصراف", command=self._settings_cancel, font=fl_label, bg=field, fg=text,
+            activebackground=surface_alt, activeforeground=text, relief="flat", bd=0,
+            padx=22, pady=7, cursor="hand2",
         )
         cancel.pack(side="right", padx=(0, 10))
 
         win.update_idletasks()
-        w = max(640, win.winfo_reqwidth())
-        h = max(480, win.winfo_reqheight())
         pw, ph = voice_win.primary_screen_size()
+        w = min(max(700, win.winfo_reqwidth()), max(360, pw - 40))
+        h = min(max(540, win.winfo_reqheight()), max(360, ph - 70))
         win.geometry("%dx%d+%d+%d" % (w, h, max(0, (pw - w) // 2), max(0, (ph - h) // 2)))
         win.deiconify()
         win.lift()
         win.focus_force()
         self._hk_entry.focus_set()
-        log("settings dialog opened")
+
+    def _capture_settings_draft(self) -> None:
+        d = self._settings_draft
+        if d is None:
+            return
+        try:
+            d["auto"] = bool(self._auto_var.get())
+            d["startup"] = bool(self._startup_var.get())
+            d["max"] = str(self._max_var.get())
+            d["device_label"] = self._device_var.get()
+            d["pending_spec"] = self._pending_spec
+            d["hk_text"] = self._hk_var.get()
+            d["hint"] = str(self._hk_hint.cget("text"))
+            d["hint_kind"] = self._hk_hint_kind
+        except (tk.TclError, AttributeError):
+            pass
+
+    def _apply_theme_preview(self) -> None:
+        self._settings_theme, self._settings_base = normalize_theme(
+            self._settings_theme, self._settings_base, self._themes)
+        self._theme_id, self._base = self._settings_theme, self._settings_base
+        self.theme_meta = get_theme(self._themes, self._theme_id)
+        self.palette = theme_palette(self._themes, self._theme_id, self._base)
+        self._render()
+        self._close_settings_window()
+        try:
+            self.root.after(1, self._build_settings_window)
+        except tk.TclError:
+            pass
+
+    def _on_theme_card(self, theme_id: str) -> None:
+        if self._settings_draft is None or theme_id == self._settings_theme:
+            return
+        self._capture_settings_draft()
+        self._settings_theme = theme_id
+        self._apply_theme_preview()
+
+    def _on_base_change(self, base: str) -> None:
+        if self._settings_draft is None or base not in ("dark", "light") or base == self._settings_base:
+            return
+        self._capture_settings_draft()
+        self._settings_base = base
+        self._apply_theme_preview()
 
     def _set_hk_hint(self, text: str, kind: str = "muted") -> None:
-        colors = {"muted": MUTED, "ok": "#86EFAC", "error": "#FCA5A5"}
+        self._hk_hint_kind = kind
+        colors = {"muted": self._p("muted"), "ok": self._p("success_soft"), "error": self._p("error_soft")}
         try:
-            self._hk_hint.configure(text=text, fg=colors.get(kind, MUTED))
+            self._hk_hint.configure(text=text, fg=colors.get(kind, self._p("muted")))
         except tk.TclError:
             pass
 
     def _on_hotkey_capture(self, event):
         ks = event.keysym
-        if ks in ("Control_L", "Control_R", "Alt_L", "Alt_R", "Shift_L", "Shift_R",
+        if ks == "Control_R":
+            # A lone tap of Right Ctrl becomes the single-tap hotkey. If another
+            # modifier is already held it is probably serving as the modifier
+            # of a classic combo, so wait for the main key instead.
+            others = any(voice_win.key_down(v) for v in (0xA2, 0x12, 0x10, 0x5B, 0x5C))
+            if not others:
+                spec = voice_win.rctrl_spec()
+                self._pending_spec = spec
+                self._hk_var.set(spec.display)
+                self._set_hk_hint("کلید جدید: Right Ctrl (یک ضربهٔ کوتاه) — برای ثبت، «ذخیره» را بزنید.", "ok")
+            return "break"
+        if ks in ("Control_L", "Alt_L", "Alt_R", "Shift_L", "Shift_R",
                   "Win_L", "Win_R", "Super_L", "Super_R", "Meta_L", "Meta_R",
                   "Caps_Lock", "Num_Lock"):
             return "break"
@@ -1298,9 +1650,15 @@ class VoiceWidget:
 
     def _settings_cancel(self) -> None:
         self._close_settings_window()
+        self._settings_draft = None
         log("settings cancelled")
+        original = getattr(self, "_settings_original", None) or (self._theme_id, self._base)
+        self._theme_id, self._base = normalize_theme(original[0], original[1], self._themes)
+        self.theme_meta = get_theme(self._themes, self._theme_id)
+        self.palette = theme_palette(self._themes, self._theme_id, self._base)
         spec = self._settings_resume_spec
         if spec is None:
+            self._render()
             return
         ok, err = self._try_hotkey(spec)
         if not ok:
@@ -1313,6 +1671,7 @@ class VoiceWidget:
                 self._render()
 
     def _settings_save(self) -> None:
+        self._capture_settings_draft()
         try:
             max_sec = int(str(self._max_var.get()).strip())
             if not (10 <= max_sec <= 300):
@@ -1335,15 +1694,22 @@ class VoiceWidget:
                 self._set_hk_hint("تغییر «اجرا با شروع ویندوز» ممکن نشد.", "error")
                 return
         device = self._device_map.get(self._device_var.get())
+        theme_id, base = normalize_theme(self._settings_theme, self._settings_base, self._themes)
+        self._theme_id, self._base = theme_id, base
+        self.theme_meta = get_theme(self._themes, theme_id)
+        self.palette = theme_palette(self._themes, theme_id, base)
         self.config["hotkey"] = spec.canonical
         self.config["auto_paste"] = bool(self._auto_var.get())
         self.config["max_record_seconds"] = max_sec
         self.config["input_device"] = device
+        self.config["theme"] = theme_id
+        self.config["base"] = base
         self._requested_spec = spec
         self._save_config()
+        self._settings_draft = None
         self._close_settings_window()
-        log("settings saved: hotkey=%s auto_paste=%s max=%s device=%s startup=%s" % (
-            spec.canonical, self.config["auto_paste"], max_sec, device, want_startup))
+        log("settings saved: hotkey=%s auto_paste=%s max=%s device=%s startup=%s theme=%s/%s" % (
+            spec.canonical, self.config["auto_paste"], max_sec, device, want_startup, theme_id, base))
         if self.state == "error":
             self._set_idle()
         else:

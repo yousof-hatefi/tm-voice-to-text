@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""Local launcher + static server for the offline Persian TinyASR web app.
+"""Local launcher + static server for the offline Persian Shenava web app.
 
 Usage (normally started from the desktop shortcut, via pythonw.exe):
 
@@ -40,16 +40,17 @@ RUNTIME_DIR = ROOT / "runtime"
 INBOX_DIR = RUNTIME_DIR / "inbox"
 SESSION_FILE = RUNTIME_DIR / "session.json"
 LOG_FILE = RUNTIME_DIR / "server.log"
-APP_ID = "tinyasr-fa-persian"
-DEFAULT_PORT = int(os.environ.get("TINYASR_PORT", "8765"))  # override is for tests / unusual setups
+APP_ID = "tm-voice-to-text-shenava"
+DEFAULT_PORT = int(os.environ.get("TMVOICE_PORT", "8765"))  # override is for tests / unusual setups
 PORT_TRIES = 20
-IDLE_TIMEOUT = int(os.environ.get("TINYASR_IDLE", str(20 * 60)))  # no page activity for this long -> exit
+IDLE_TIMEOUT = int(os.environ.get("TMVOICE_IDLE", str(20 * 60)))  # no page activity for this long -> exit
 PAGE_ALIVE_WINDOW = 7.0  # seconds; the page sends a heartbeat every 3 s
 QUEUE_RECHECK = 8.0  # a queued file still waiting after this long gets a browser tab
 MAX_UPLOAD = 4 * 1024 ** 3
 
 mimetypes.add_type("application/wasm", ".wasm")
 mimetypes.add_type("text/javascript", ".js")
+mimetypes.add_type("text/javascript", ".mjs")
 mimetypes.add_type("application/json", ".json")
 mimetypes.add_type("application/gzip", ".gz")
 mimetypes.add_type("audio/ogg", ".ogg")
@@ -147,8 +148,8 @@ def page_is_alive() -> bool:
 def request_browser(port: int, token: str, dropped: bool = True) -> None:
     """Open the app page in the default browser, at most once every few seconds."""
     global last_browser_open
-    if os.environ.get("TINYASR_NO_BROWSER") == "1":  # used by automated tests
-        log("browser requested (suppressed by TINYASR_NO_BROWSER)")
+    if os.environ.get("TMVOICE_NO_BROWSER") == "1":  # used by automated tests
+        log("browser requested (suppressed by TMVOICE_NO_BROWSER)")
         return
     with browser_lock:
         now = time.monotonic()
@@ -175,7 +176,7 @@ def schedule_recheck(item_id: str, delay: float = QUEUE_RECHECK) -> None:
 
 
 class Handler(SimpleHTTPRequestHandler):
-    server_version = "TinyASR-FA/1.0"
+    server_version = "TMVoiceToText/2.0"
     protocol_version = "HTTP/1.1"
 
     def __init__(self, *args, **kwargs):
@@ -319,7 +320,7 @@ class Server(ThreadingHTTPServer):
 # ---------------------------------------------------------------------------------------------------
 
 def ping(port: int, timeout: float = 0.8) -> dict | None:
-    """Return the /api/ping answer of a TinyASR server, or None."""
+    """Return the /api/ping answer of a TM Voice to Text server, or None."""
     try:
         with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/ping", timeout=timeout) as resp:
             data = json.loads(resp.read().decode("utf-8"))
@@ -371,7 +372,7 @@ def post_file(port: int, token: str, path: Path) -> bool:
 
 
 def open_browser(port: int, token: str, dropped: bool = False) -> None:
-    if os.environ.get("TINYASR_NO_BROWSER") == "1":  # used by automated tests
+    if os.environ.get("TMVOICE_NO_BROWSER") == "1":  # used by automated tests
         return
     url = f"http://127.0.0.1:{port}/?s={token}" + ("&drop=1" if dropped else "")
     try:
