@@ -129,11 +129,11 @@ nothing is downloaded at runtime.
    - [Node.js LTS](https://nodejs.org/) — the default installer options are fine.
    - A Chromium-based browser (Chrome or Edge) for the web app.
 
-2. **Clone the repository** (replace `OWNER/REPO` with the repository path):
+2. **Clone the repository**:
 
    ```powershell
-   git clone https://github.com/OWNER/REPO.git "TM Voise to Text"
-   cd "TM Voise to Text"
+   git clone https://github.com/yousof-hatefi/tm-voice-to-text.git
+   cd tm-voice-to-text
    ```
 
 3. **Install the Python packages**
@@ -164,8 +164,7 @@ nothing is downloaded at runtime.
    Double-click **تایپ صوتی فارسی** for the widget and **تبدیل صدا به متن فارسی**
    for the web app. Both can run at the same time.
 
-> **Note:** The app folder name on Windows uses the spelling `TM Voise to Text`
-> in this guide's examples. You can clone into any folder name; run
+> **Note:** You can clone into any folder name; run
 > `python install_shortcuts.py` again after moving or renaming the folder.
 
 ### Running without shortcuts
@@ -418,7 +417,7 @@ and transcript merging).
 ## Project structure
 
 ```text
-TM Voise to Text/
+tm-voice-to-text/
 ├─ voice_hotkey.py          Voice-typing widget (UI, themes, hotkey, clipboard/paste, settings)
 ├─ voice_win.py             Win32 helpers: hotkey hook + RegisterHotKey, clipboard, SendInput, shortcuts, mutex
 ├─ voice_recorder.py        Microphone capture + resampling to 16 kHz
