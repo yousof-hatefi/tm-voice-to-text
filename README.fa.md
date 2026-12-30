@@ -19,6 +19,8 @@
 
 هیچ صدا، متن یا اطلاعاتی از رایانهٔ شما خارج نمی‌شود؛ همه‌چیز آفلاین است.
 
+![نمای کلی TM Voice to Text نسخهٔ ۲ — برنامهٔ وب، حالت‌های ویجت و چهار پوسته](docs/screenshots/promo.png)
+
 ![حالت‌های ویجت تایپ صوتی](docs/screenshots/widget-states.png)
 
 ![چهار پوسته در دو پایهٔ تیره و روشن](docs/screenshots/themes.png)

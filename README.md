@@ -27,6 +27,8 @@ recognition model (`Shenava-Rizeh-v1.0-ONNX-fp16`, Apache-2.0, about 59 MB):
 Everything runs on your own computer. No audio, text, or telemetry ever leaves
 your machine.
 
+![TM Voice to Text v2 overview — web app, widget states and four themes](docs/screenshots/promo.png)
+
 ![Voice typing widget states](docs/screenshots/widget-states.png)
 
 ![The four themes in dark and light](docs/screenshots/themes.png)
