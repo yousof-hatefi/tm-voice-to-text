@@ -3,16 +3,18 @@
  * Offline Persian speech-to-text engine for the desktop widget.
  *
  * Runs Shenava Rizeh 32M (ONNX fp16, embedded weights) with ONNX Runtime Web
- * (WASM backend, single thread) inside Node.js, so the hotkey path does not
- * need a browser tab. Audio input is raw mono float32 PCM at 16 kHz (little
- * endian), prepared by voice_hotkey.py from the microphone recording.
+ * (WASM backend) inside Node.js, so the hotkey path does not need a browser tab.
+ * Audio input is raw mono float32 PCM at 16 kHz (little endian), prepared by
+ * voice_hotkey.py from the microphone recording.
  *
  * Usage:
  *   node asr_engine.js --pcm <file.f32> [--lang fa] [--model <onnx>]
+ *   node asr_engine.js --daemon [--lang fa] [--model <onnx>]
  *
- * Prints exactly one JSON object on stdout:
- *   {"ok":true,"text":"...","lang":"fa","duration":..,"rtf":..,"ms_total":..}
- *   {"ok":false,"error":"..."}   (exit code 1)
+ * Prints exactly one JSON object on stdout for one-shot mode:
+ *   {"ok":true,...}
+ * For --daemon mode, prints {"ready":true} first, then one JSON object per
+ * stdin line: {"pcm":"<file.f32>"}
  *
  * Shenava Rizeh: https://huggingface.co/Reza2kn/Shenava-Rizeh-v1.0-ONNX-fp16 (Apache-2.0)
  * ONNX Runtime:  https://github.com/microsoft/onnxruntime (MIT)
@@ -22,6 +24,7 @@
 const fs = require('fs');
 const path = require('path');
 const Module = require('module');
+const readline = require('readline');
 const { pathToFileURL } = require('url');
 const core = require('./app/shenava-core.js');
 
@@ -37,7 +40,7 @@ const DEFAULT_PATHS = {
 };
 
 function parseArgs(argv) {
-  const opts = { pcm: '', lang: 'fa', model: '', tokens: '', preprocessor: '', melFilters: '', help: false };
+  const opts = { pcm: '', lang: 'fa', model: '', tokens: '', preprocessor: '', melFilters: '', help: false, daemon: false };
   for (let i = 2; i < argv.length; i++) {
     const a = argv[i];
     const next = () => {
@@ -50,6 +53,7 @@ function parseArgs(argv) {
     else if (a === '--tokens') opts.tokens = next();
     else if (a === '--preprocessor') opts.preprocessor = next();
     else if (a === '--mel-filters') opts.melFilters = next();
+    else if (a === '--daemon') opts.daemon = true;
     else if (a === '--help' || a === '-h') opts.help = true;
     else throw new Error('unknown argument: ' + a);
   }
@@ -78,16 +82,17 @@ function readJson(file) {
   return JSON.parse(fs.readFileSync(file, 'utf8'));
 }
 
-async function run(opts) {
-  const t0 = performance.now();
-  if (!opts.pcm) throw new Error('--pcm is required');
-  const raw = fs.readFileSync(opts.pcm);
+function readPcm(file) {
+  const raw = fs.readFileSync(file);
   const sampleCount = Math.floor(raw.byteLength / 4);
   if (sampleCount <= 0) throw new Error('empty audio');
   const pcm = new Float32Array(sampleCount);
   // copy exact bytes, independent of Node's Buffer pool alignment
   Buffer.from(pcm.buffer, pcm.byteOffset, sampleCount * 4).set(raw.subarray(0, sampleCount * 4));
+  return pcm;
+}
 
+async function buildEngine(opts) {
   const modelPath = opts.model || DEFAULT_PATHS.model;
   const tokenPath = opts.tokens || DEFAULT_PATHS.tokens;
   const preprocessorPath = opts.preprocessor || DEFAULT_PATHS.preprocessor;
@@ -97,9 +102,8 @@ async function run(opts) {
   ];
   const ort = loadOrt(DEFAULT_PATHS.vendor);
 
-  // Run exactly one inference window at a time. The Node process is short-lived
-  // (one recording per invocation), so the session loads once per call.
-  const engine = core.createEngine({
+  // The session is loaded lazily on first transcribe; the daemon preloads it.
+  return core.createEngine({
     ort,
     tokens,
     preprocessor,
@@ -112,8 +116,9 @@ async function run(opts) {
       graphOptimizationLevel: 'all',
     }),
   });
+}
 
-  const result = await engine.transcribe(pcm);
+function resultToOut(result, opts) {
   const duration = result.duration;
   const out = {
     ok: true,
@@ -122,17 +127,46 @@ async function run(opts) {
     engine: core.ENGINE_NAME,
     duration: Number(duration.toFixed(3)),
     rtf: result.rtf,
-    ms_total: Math.round(performance.now() - t0),
-    ms_load: result.ms_load,
-    ms_asr: result.ms_asr,
-    ms_infer: result.ms_infer,
-    ms_feature: result.ms_feature,
-    ms_decode: result.ms_decode,
+    ms_total: Math.round(result.ms_total || 0),
+    ms_load: result.ms_load || 0,
+    ms_asr: result.ms_asr || 0,
+    ms_infer: result.ms_infer || 0,
+    ms_feature: result.ms_feature || 0,
+    ms_decode: result.ms_decode || 0,
     segments: result.segments || 0,
     words_count: result.text ? result.text.split(/\s+/).filter(Boolean).length : 0,
   };
   if (result.silent) out.silent = true;
   return out;
+}
+
+async function run(opts) {
+  if (!opts.pcm) throw new Error('--pcm is required');
+  const pcm = readPcm(opts.pcm);
+  const engine = await buildEngine(opts);
+  const result = await engine.transcribe(pcm);
+  return resultToOut(result, opts);
+}
+
+async function runDaemon() {
+  const opts = parseArgs(process.argv);
+  const engine = await buildEngine(opts);
+  await engine.getSession();
+  process.stdout.write(JSON.stringify({ ready: true }) + '\n');
+  const rl = readline.createInterface({ input: process.stdin });
+  rl.on('line', async (line) => {
+    if (!line || !line.trim()) return;
+    let msg;
+    try { msg = JSON.parse(line); } catch (e) { return; }
+    if (!msg || !msg.pcm) return;
+    try {
+      const pcm = readPcm(msg.pcm);
+      const result = await engine.transcribe(pcm);
+      process.stdout.write(JSON.stringify(resultToOut(result, opts)) + '\n');
+    } catch (err) {
+      process.stdout.write(JSON.stringify({ ok: false, error: String(err && err.stack || err) }) + '\n');
+    }
+  });
 }
 
 function main() {
@@ -146,8 +180,16 @@ function main() {
   if (opts.help) {
     process.stdout.write(
       'Usage: node asr_engine.js --pcm <raw-float32-16k-mono.f32> [--lang fa]\n' +
-      'Optional: --model <model.onnx> --tokens <tokens.json> --preprocessor <preprocessor.json> --mel-filters <mel.json>\n'
+      'Optional: --model <model.onnx> --tokens <tokens.json> --preprocessor <preprocessor.json> --mel-filters <mel.json>\n' +
+      'Daemon mode: node asr_engine.js --daemon\n'
     );
+    return;
+  }
+  if (opts.daemon) {
+    runDaemon().catch((err) => {
+      process.stdout.write(JSON.stringify({ ok: false, error: String((err && err.stack) || err) }) + '\n');
+      process.exitCode = 1;
+    });
     return;
   }
   run(opts).then((result) => {
@@ -159,4 +201,4 @@ function main() {
 }
 
 if (require.main === module) main();
-module.exports = { parseArgs, loadOrt, run };
+module.exports = { parseArgs, loadOrt, run, readPcm };

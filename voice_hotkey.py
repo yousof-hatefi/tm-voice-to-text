@@ -311,6 +311,47 @@ def find_node() -> str:
     return ""
 
 
+_ENGINE_DAEMON: subprocess.Popen | None = None
+_ENGINE_DAEMON_LOCK = threading.Lock()
+
+
+def get_engine_daemon():
+    """Start (once) the persistent `asr_engine.js --daemon` process."""
+    global _ENGINE_DAEMON
+    if _ENGINE_DAEMON is None:
+        node = find_node()
+        if not node:
+            raise RuntimeError("Node.js not found")
+        proc = subprocess.Popen(
+            [node, str(ENGINE_JS), "--daemon"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            bufsize=1,
+            cwd=str(ROOT),
+        )
+        ready = proc.stdout.readline() if proc.stdout is not None else ""
+        if not ready or '"ready"' not in ready:
+            raise RuntimeError("engine daemon did not become ready: %r" % (ready,))
+        _ENGINE_DAEMON = proc
+    return _ENGINE_DAEMON
+
+
+def send_engine_request(payload: dict) -> dict:
+    """Send one JSON request to the persistent engine daemon and return its JSON response."""
+    proc = get_engine_daemon()
+    try:
+        proc.stdin.write(json.dumps(payload) + "\n")
+        proc.stdin.flush()
+    except (BrokenPipeError, ValueError, OSError):
+        raise RuntimeError("engine daemon stdin is closed")
+    line = proc.stdout.readline() if proc.stdout is not None else ""
+    if not line:
+        raise RuntimeError("engine daemon closed stdout")
+    return json.loads(line)
+
+
 def pythonw_path() -> str:
     try:
         p = Path(sys.executable).with_name("pythonw.exe")
@@ -1058,25 +1099,34 @@ class VoiceWidget:
         worker.start()
 
     def _run_engine(self, pcm_path: Path, lang: str) -> dict:
-        cmd = [self.node_path, str(ENGINE_JS), "--pcm", str(pcm_path), "--lang", lang]
-        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-        proc = subprocess.run(cmd, cwd=str(ROOT), capture_output=True, timeout=300,
-                              creationflags=flags)
-        stdout = proc.stdout.decode("utf-8", "replace").strip()
-        stderr = proc.stderr.decode("utf-8", "replace").strip()
-        if stderr:
-            log("engine stderr: %s" % stderr[-700:])
-        if not stdout:
-            raise RuntimeError("engine produced no output (exit %s): %s" % (proc.returncode, stderr[-400:]))
         try:
-            data = json.loads(stdout.splitlines()[-1])
-        except Exception as exc:
-            raise RuntimeError("engine output was not JSON: %r (%r)" % (stdout[-300:], exc))
-        if not isinstance(data, dict):
-            raise RuntimeError("engine output was not a JSON object")
-        if not data.get("ok"):
-            log("engine error: %s" % str(data.get("error", ""))[:900])
-        return data
+            data = send_engine_request({"pcm": str(pcm_path)})
+            if not isinstance(data, dict):
+                raise RuntimeError("engine daemon returned non-JSON")
+            if not data.get("ok"):
+                log("engine error: %s" % str(data.get("error", ""))[:900])
+            return data
+        except Exception:
+            # fall back to the one-shot node invocation
+            cmd = [self.node_path, str(ENGINE_JS), "--pcm", str(pcm_path), "--lang", lang]
+            flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            proc = subprocess.run(cmd, cwd=str(ROOT), capture_output=True, timeout=300,
+                                  creationflags=flags)
+            stdout = proc.stdout.decode("utf-8", "replace").strip()
+            stderr = proc.stderr.decode("utf-8", "replace").strip()
+            if stderr:
+                log("engine stderr: %s" % stderr[-700:])
+            if not stdout:
+                raise RuntimeError("engine produced no output (exit %s): %s" % (proc.returncode, stderr[-400:]))
+            try:
+                data = json.loads(stdout.splitlines()[-1])
+            except Exception as exc:
+                raise RuntimeError("engine output was not JSON: %r (%r)" % (stdout[-300:], exc))
+            if not isinstance(data, dict):
+                raise RuntimeError("engine output was not a JSON object")
+            if not data.get("ok"):
+                log("engine error: %s" % str(data.get("error", ""))[:900])
+            return data
 
     def _process_worker(self, gen: int, rec: Recorder | None, sim: bool, target: int,
                         wall: float, cfg: dict) -> None:
