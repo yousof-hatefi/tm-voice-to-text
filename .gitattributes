@@ -1,0 +1,2 @@
+# Count the Rust engine and server sources in GitHub's language bar
+*.rs linguist-language=Rust linguist-detectable=true
