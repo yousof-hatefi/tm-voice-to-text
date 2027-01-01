@@ -75,7 +75,7 @@ def main(argv=None) -> int:
     args = parser.parse_args(argv)
 
     pyw = pythonw_exe()
-    server = ROOT / "server.py"
+    server = ROOT / "open_app.py"
     widget = ROOT / "voice_hotkey.py"
     icon = "%s,0" % ICON
 

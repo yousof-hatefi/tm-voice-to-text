@@ -21,7 +21,7 @@ licenses apply to the corresponding files and components.
 - **Integration code written for this project:** `app/shenava-core.js`
   (feature extraction, windowing, silence detection, greedy CTC decoding and
   chunk merging), `app/shenava-worker.js` (browser Web Worker), `asr_engine.js`
-  (Node.js CLI used by the desktop widget) and `app/index.html` (web UI).
+  (Node.js fallback engine) and `app/index.html` (web UI).
   These files are original to TM Voice to Text and are not copied from the
   upstream project.
 
@@ -35,14 +35,16 @@ licenses apply to the corresponding files and components.
   - `ort.wasm.min.js` — ONNX Runtime Web loader (WASM backend).
   - `ort-wasm-simd-threaded.mjs` and `ort-wasm-simd-threaded.wasm` — the
     WebAssembly build, used in single-threaded SIMD mode by both the desktop
-    widget (inside Node.js) and the offline web app (inside a Web Worker).
+    widget fallback (inside Node.js) and the offline web app (inside a Web Worker).
 
 ## Runtime dependencies (not bundled)
 
 - **NumPy** — BSD-3-Clause — <https://numpy.org/>
 - **python-sounddevice** / PortAudio — MIT — <https://python-sounddevice.readthedocs.io/>
-- **Node.js** — MIT — <https://nodejs.org/> (required on the machine to run
-  `asr_engine.js` for the voice-typing widget; the web app runs the engine in the browser).
+- **ONNX Runtime** (native `onnxruntime.dll`) — MIT — used by the Rust engine.
+- **Rust crates** — `ort`, `half`, `serde_json`, `regex`, `tiny_http`,
+  `getrandom`, `open` — MIT and/or Apache-2.0; see `rust/Cargo.lock`.
+- **Node.js** — MIT — <https://nodejs.org/> (optional, only for the fallback engine).
 - **Python / Tcl/Tk** — PSF License / Tcl/Tk License — <https://www.python.org/>
 - **GitHub** is only used to host the source code; nothing in this project
   contacts GitHub or any other network service at runtime.

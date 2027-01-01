@@ -1,0 +1,18 @@
+[package]
+name = "tmvoice"
+version = "2.0.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+
+[dependencies]
+getrandom = "0.4.4"
+half = "2.7.1"
+open = "5.4.5"
+ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "load-dynamic", "api-22", "half"] }
+regex = "1.13.2"
+serde_json = "1.0.157"
+tiny_http = "0.12.2"
+
+[profile.release]
+lto = true
+strip = true

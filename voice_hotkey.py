@@ -39,6 +39,7 @@ import tkinter as tk
 import tkinter.font as tkfont
 from tkinter import ttk
 
+import rust_bins
 import voice_win
 from voice_recorder import (
     TARGET_SR,
@@ -315,28 +316,13 @@ _ENGINE_DAEMON: subprocess.Popen | None = None
 _ENGINE_DAEMON_LOCK = threading.Lock()
 
 
-def get_engine_daemon():
-    """Start (once) the persistent `asr_engine.js --daemon` process."""
-    global _ENGINE_DAEMON
-    if _ENGINE_DAEMON is None:
-        node = find_node()
-        if not node:
-            raise RuntimeError("Node.js not found")
-        proc = subprocess.Popen(
-            [node, str(ENGINE_JS), "--daemon"],
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-            text=True,
-            encoding="utf-8",
-            bufsize=1,
-            cwd=str(ROOT),
-        )
-        ready = proc.stdout.readline() if proc.stdout is not None else ""
-        if not ready or '"ready"' not in ready:
-            raise RuntimeError("engine daemon did not become ready: %r" % (ready,))
-        _ENGINE_DAEMON = proc
-    return _ENGINE_DAEMON
+def engine_command() -> list[str]:
+    """Prefer the Rust engine; fall back to asr_engine.js on Node.js."""
+    rust = rust_bins.engine()
+    if rust:
+        return [rust]
+    node = find_node()
+    return [node, str(ENGINE_JS)] if node and ENGINE_JS.is_file() else []
 
 
 def reset_engine_daemon() -> None:
@@ -348,6 +334,31 @@ def reset_engine_daemon() -> None:
             proc.kill()
         except OSError:
             pass
+
+
+def get_engine_daemon():
+    """Start (once) the persistent `asr_engine.js --daemon` process."""
+    global _ENGINE_DAEMON
+    if _ENGINE_DAEMON is None:
+        command = engine_command()
+        if not command:
+            raise RuntimeError("no speech engine (Rust binary or Node.js) found")
+        proc = subprocess.Popen(
+            command + ["--daemon"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            bufsize=1,
+            encoding="utf-8",
+            cwd=str(ROOT),
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        ready = proc.stdout.readline() if proc.stdout is not None else ""
+        if not ready or '"ready"' not in ready:
+            raise RuntimeError("engine daemon did not become ready: %r" % (ready,))
+        _ENGINE_DAEMON = proc
+    return _ENGINE_DAEMON
 
 
 def send_engine_request(payload: dict) -> dict:
@@ -394,7 +405,7 @@ class VoiceWidget:
         self.args = args
         self.config = config
         self.node_path = node_path or ""
-        self._engine_ready = bool(self.node_path and ENGINE_JS.is_file())
+        self._engine_ready = bool(engine_command())
         self._engine_error = "موتور تبدیل (Node.js یا asr_engine.js) پیدا نشد؛ نصب برنامه را بررسی کنید."
 
         # theme / palette (4 themes x dark/light, shared with the web app)
@@ -1122,7 +1133,7 @@ class VoiceWidget:
             return data
         except Exception:
             # fall back to the one-shot node invocation
-            cmd = [self.node_path, str(ENGINE_JS), "--pcm", str(pcm_path), "--lang", lang]
+            cmd = engine_command() + ["--pcm", str(pcm_path), "--lang", lang]
             flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
             proc = subprocess.run(cmd, cwd=str(ROOT), capture_output=True, timeout=300,
                                   creationflags=flags)
@@ -1287,7 +1298,9 @@ class VoiceWidget:
 
     def _open_full_app(self) -> None:
         try:
-            subprocess.Popen([pythonw_path(), str(SERVER_PY)], cwd=str(ROOT), close_fds=True)
+            server = rust_bins.binary("tmvoice-server")
+            command = [server] if server else [pythonw_path(), str(SERVER_PY)]
+            subprocess.Popen(command, cwd=str(ROOT), close_fds=True)
             log("opened full converter app")
         except Exception as exc:
             log("could not open full app: %r" % (exc,))
@@ -1880,8 +1893,8 @@ def main(argv=None) -> int:
     try:
         config = load_config(CONFIG_FILE)
         node_path = find_node()
-        if not node_path:
-            log("Node.js not found; transcription will not work until it is installed")
+        if not engine_command():
+            log("no speech engine found; build rust/ or install Node.js")
         widget = VoiceWidget(args, config, node_path)
         widget.root.mainloop()
     except Exception:

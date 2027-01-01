@@ -7,11 +7,13 @@
 [![Persian docs](https://img.shields.io/badge/مستندات-فارسی-0f766e)](README.fa.md)
 [![Platform](https://img.shields.io/badge/platform-Windows%2010%20%7C%2011-0078D6?logo=windows&logoColor=white)](#requirements)
 [![Python](https://img.shields.io/badge/Python-3.10%2B-3776AB?logo=python&logoColor=white)](#requirements)
-[![Node.js](https://img.shields.io/badge/Node.js-18%2B-339933?logo=nodedotjs&logoColor=white)](#requirements)
+[![Rust](https://img.shields.io/badge/Rust-stable-000000?logo=rust&logoColor=white)](#requirements)
 [![Offline](https://img.shields.io/badge/network-100%25%20offline-16a34a)](#privacy-and-offline-use)
 [![License](https://img.shields.io/badge/license-GPL--3.0--or--later-blue)](LICENSE)
 
 **[راهنمای فارسی (Persian documentation)](README.fa.md)**
+
+**⬇️ [Download for Windows (Rust, recommended)](https://github.com/yousof-hatefi/tm-voice-to-text/releases/latest/download/tm-voice-to-text-rust-windows.zip)** · [All releases](https://github.com/yousof-hatefi/tm-voice-to-text/releases)
 
 </div>
 
@@ -47,8 +49,8 @@ your machine.
   keep working. Any other combination (for example `Ctrl+Shift+Space`) can be
   assigned in Settings.
 - **Local transcription with Shenava Rizeh 32M** — records the microphone and
-  transcribes it with the Shenava ONNX fp16 model through ONNX Runtime Web
-  (WASM) inside Node.js; no browser tab or network is needed.
+  transcribes it with the Shenava ONNX fp16 model in a native Rust engine on
+  ONNX Runtime; no browser tab or network is needed.
 - **Clipboard + auto-paste** — the transcript is copied to the clipboard and
   pasted into the target window with a simulated `Ctrl+V`. If you switch to a
   different window while transcription is running, nothing is force-pasted; the
@@ -101,7 +103,7 @@ your machine.
   save the transcript as a UTF-8 `.txt` file.
 - **Queue** — files forwarded to the running server while the page is busy are
   queued and picked up one after another.
-- **Zero dependencies** — `server.py` only uses the Python standard library.
+- **Small native server** — a single Rust executable, bound to localhost only.
 
 ## Requirements
 
@@ -109,7 +111,8 @@ your machine.
 |---|---|
 | OS | Windows 10 / 11 (64-bit). Developed and tested on Windows 11. |
 | Python | 3.10 or newer (tested with 3.12) with Tkinter, plus `numpy` and `sounddevice` (`pip install -r requirements.txt`). |
-| Node.js | 18 or newer (tested with 26). Required only for the voice-typing widget, which runs the Shenava engine inside Node.js. |
+| Rust | Stable toolchain, to build the engine and the server. |
+| ONNX Runtime | `onnxruntime.dll` 1.22 or newer (x64), next to the built engine. |
 | Browser | A Chromium-based browser (Chrome or Edge) for the web app. |
 | Microphone | Any input device recognized by Windows / PortAudio. |
 
@@ -119,14 +122,16 @@ nothing is downloaded at runtime.
 
 ## Installation
 
-> The steps below are for installing from source. No build step is needed — the
-> Python scripts and the bundled WASM/model files are the application.
+> The steps below are for installing from source. The speech engine and the local
+> server are written in Rust and built once; the widget is Python.
 
 1. **Install the prerequisites**
 
    - [Python 3.12 for Windows](https://www.python.org/downloads/windows/) —
      during setup keep **“Add python.exe to PATH”** and **tcl/tk and IDLE** checked.
-   - [Node.js LTS](https://nodejs.org/) — the default installer options are fine.
+   - [Rust](https://rustup.rs) (stable) — builds the speech engine and the local server.
+   - `onnxruntime.dll` 1.22 or newer, x64, from the
+     [ONNX Runtime releases](https://github.com/microsoft/onnxruntime/releases).
    - A Chromium-based browser (Chrome or Edge) for the web app.
 
 2. **Clone the repository**:
@@ -136,13 +141,23 @@ nothing is downloaded at runtime.
    cd tm-voice-to-text
    ```
 
-3. **Install the Python packages**
+3. **Build the Rust engine and server**
+
+   ```powershell
+   cd rust
+   cargo build --release
+   cd ..
+   ```
+
+   Then copy `onnxruntime.dll` into `rust\target\release\`.
+
+4. **Install the Python packages**
 
    ```powershell
    py -3 -m pip install -r requirements.txt
    ```
 
-4. **Create the Windows shortcuts**
+5. **Create the Windows shortcuts**
 
    ```powershell
    py -3 install_shortcuts.py
@@ -159,7 +174,7 @@ nothing is downloaded at runtime.
    | Send To | *تبدیل صدا به متن فارسی* | Right-click → Send To on audio files |
    | Startup | *تایپ صوتی فارسی* | Starts the widget when Windows starts (disable with `--no-startup`) |
 
-5. **Start using it**
+6. **Start using it**
 
    Double-click **تایپ صوتی فارسی** for the widget and **تبدیل صدا به متن فارسی**
    for the web app. Both can run at the same time.
@@ -174,10 +189,10 @@ nothing is downloaded at runtime.
 pythonw voice_hotkey.py
 
 # Local web app (opens the default browser, serves 127.0.0.1 only)
-pythonw server.py
+rust\target\release\tmvoice-server.exe
 
 # Optional: forward a file to the running web app (or start it with the file)
-python server.py "C:\path\to\voice.ogg"
+rust\target\release\tmvoice-server.exe "C:\path\to\voice.ogg"
 ```
 
 `install_shortcuts.py --no-startup` creates the Desktop, Start Menu, and Send To
@@ -338,7 +353,7 @@ voice_hotkey.py  ──►  voice_recorder.py  ──►  sounddevice / PortAudi
   themes (app/themes.json)
         │
         ▼  runtime/tmp/<uuid>.f32
-  node asr_engine.js  ──►  app/shenava-core.js  ──►  app/vendor/ort/ (ONNX Runtime Web WASM)
+  tmvoice-engine (Rust)  ──►  rust/src/core.rs  ──►  ONNX Runtime (native)
         │                                          └─► app/models/shenava/ (ONNX model, tokens, mel filters)
         ▼  one JSON line: {ok, text, lang, duration, rtf, ms_total, ...}
 voice_hotkey.py  ──►  Win32 clipboard (CF_UNICODETEXT)
@@ -363,12 +378,13 @@ SendInput Ctrl+V into the remembered foreground window (if auto_paste is on)
 - **`voice_recorder.py`** — microphone capture using `sounddevice`, level
   metering for the waveform, device fallback, and high-quality resampling to
   16 kHz float32.
-- **`asr_engine.js`** — runs the Shenava Rizeh 32M ONNX model with ONNX Runtime
-  Web (single-threaded WASM) inside Node.js through the shared core, and prints
-  a single JSON result. This is what makes hotkey dictation work without an open
-  browser tab.
-- **`app/shenava-core.js`** — pure-JavaScript inference core shared by Node.js
-  and the browser worker: float16 conversion, resampling, NeMo-compatible
+- **`rust/src/bin/tmvoice-engine.rs`** — the speech engine: runs the Shenava
+  Rizeh 32M ONNX model on native ONNX Runtime and stays loaded between
+  dictations.
+- **`rust/src/core.rs`** — log-mel features, silence-aware segmentation, greedy
+  CTC decoding and overlap-aware merging.
+- **`app/shenava-core.js`** — the web app's inference core, used in the browser
+  worker: float16 conversion, resampling, NeMo-compatible
   log-mel feature extraction (Slaney 80×257 filters, 2005 frames), silence
   detection, 20-second window segmentation with silence-aware splits and 0.6 s
   overlap, greedy CTC decoding (blank id 1024, SentencePiece cleanup) and
@@ -378,10 +394,11 @@ SendInput Ctrl+V into the remembered foreground window (if auto_paste is on)
   ONNX Runtime session and transcribes PCM sent by the page.
 - **`app/themes.json`** — the shared palette definitions for the four themes in
   both dark and light bases, read by the widget and fetched by the web app.
-- **`server.py`** — token-protected local static server / launcher for the web
-  app. It serves the app folder (including the model and ORT WASM), opens the
-  browser, forwards files dropped onto the shortcut to the running server, and
-  exits after 20 minutes of inactivity.
+- **`rust/src/bin/tmvoice-server.rs`** — token-protected local server and
+  launcher for the web app. It serves the app folder, opens the browser, forwards
+  dropped files to the running server, and exits after 20 minutes of inactivity.
+- **`asr_engine.js`**, **`server.py`** — the earlier implementations, used only
+  when the Rust binaries are not built.
 - **`app/index.html`** — the localized Persian web UI: theme picker and CSS/SVG
   motifs, audio decoding to 16 kHz, microphone capture with an AudioWorklet,
   the worker client, drag & drop, the audio player and save/copy actions.
@@ -390,16 +407,15 @@ SendInput Ctrl+V into the remembered foreground window (if auto_paste is on)
 
 ### Engine CLI (optional)
 
-`asr_engine.js` can be used on its own for testing. It expects raw mono
+`tmvoice-engine` can be used on its own for testing. It expects raw mono
 little-endian float32 PCM at 16 kHz:
 
 ```powershell
-node asr_engine.js --pcm speech-16k.f32 [--lang fa]
+rust\target\release\tmvoice-engine.exe --pcm speech-16k.f32 [--lang fa]
 ```
 
-Optional flags: `--model`, `--tokens`, `--preprocessor`, `--mel-filters` override
-the bundled files. It prints one JSON line, for example
-`{"ok":true,"text":"…","lang":"fa","engine":"Shenava Rizeh 32M","duration":13.44,"rtf":0.18,"ms_total":2350,…}`,
+It prints one JSON line, for example
+`{"ok":true,"text":"…","lang":"fa","engine":"Shenava Rizeh 32M","duration":13.44,"rtf":0.05,"ms_total":900,…}`,
 and exits with code 1 on failure.
 
 ### Tests
@@ -407,6 +423,7 @@ and exits with code 1 on failure.
 ```powershell
 python -m unittest tests.test_v2 -v
 node --test tests/shenava_core.test.js
+cargo test --release --manifest-path rust/Cargo.toml
 ```
 
 The Python tests cover the theme palettes, config defaults/migration, hotkey
@@ -421,8 +438,11 @@ tm-voice-to-text/
 ├─ voice_hotkey.py          Voice-typing widget (UI, themes, hotkey, clipboard/paste, settings)
 ├─ voice_win.py             Win32 helpers: hotkey hook + RegisterHotKey, clipboard, SendInput, shortcuts, mutex
 ├─ voice_recorder.py        Microphone capture + resampling to 16 kHz
-├─ asr_engine.js            Node.js CLI around the Shenava core and ONNX Runtime Web
-├─ server.py                Local server + launcher for the web app (stdlib only)
+├─ rust/                    Speech engine (tmvoice-engine) and local server (tmvoice-server)
+├─ rust_bins.py             Locates the built Rust binaries
+├─ open_app.py              Shortcut target that starts the web app server
+├─ asr_engine.js            Fallback engine (Node.js), used only if Rust is not built
+├─ server.py                Fallback server (Python), used only if Rust is not built
 ├─ install_shortcuts.py     Creates/refreshes Desktop, Start Menu, Send To, Startup shortcuts
 ├─ requirements.txt         Python packages (numpy, sounddevice)
 ├─ voice-config.json        Local settings (created automatically; git-ignored)
